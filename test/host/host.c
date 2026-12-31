@@ -305,6 +305,9 @@ static int key_held = -1;
 static uint8_t joy2_held;       // controller 2's, the same way
 // VZ200 v0.9.3: the kernel reports an ADAM keyboard in controller 2's
 // slots (hi, lo, status/seq); adamkey=XX scripts one key byte.
+// v0.9.5: the same slots carry a Pencil II key byte pos|mod<<6 with
+// status 0 (or 3, Pencil BIOS found); pencilkey=XX scripts one,
+// pencilstatus=N sets the status (3 auto-enables in the plugin).
 static uint8_t adam_sim_key;
 static int adam_sim_seq, adam_sim_status;
 static int key2_held = -1;
@@ -435,6 +438,8 @@ static void event(const char *what, const char *v) {
     else if (!strcmp(what, "key2")) key2_held = keypad_key(what, v);
     else if (!strcmp(what, "adamkey")) { adam_sim_key = (uint8_t)strtol(v, NULL, 16); adam_sim_status = 1; adam_sim_seq = (adam_sim_seq + 1) & 3; }
     else if (!strcmp(what, "adamstatus")) adam_sim_status = atoi(v);
+    else if (!strcmp(what, "pencilkey")) { adam_sim_key = (uint8_t)strtol(v, NULL, 16); if (adam_sim_status == 1 || adam_sim_status == 2) adam_sim_status = 0; adam_sim_seq = (adam_sim_seq + 1) & 3; }
+    else if (!strcmp(what, "pencilstatus")) adam_sim_status = atoi(v);
     else if ((k = pad_of(what, "pad", "")) >= 0) {
         pad_in[k] = strcmp(v, "off") != 0;
         if (pad_in[k]) pad_state[k].buttons = names(v, pad, 18);
@@ -1036,8 +1041,8 @@ static void f_controller(uint8_t held, int key_down, uint8_t *joy, uint8_t *fire
 
 void cvf_input(uint8_t *joy, uint8_t *fire, uint8_t *key) { f_controller(joy_held, key_held, joy, fire, key); }
 #ifdef CVF_CTRL2
-// VZ200 kernel: controller 2's report slots carry the ADAM keyboard
-// (key hi, key lo, (status<<2)|seq), not a second pad.
+// VZ200 kernel: controller 2's report slots carry the ADAM/Pencil
+// keyboard (key hi, key lo, (status<<2)|seq), not a second pad.
 void cvf_input2(uint8_t *joy, uint8_t *fire, uint8_t *key) {
     (void)joy2_held; (void)key2_held;
     *joy = (uint8_t)(adam_sim_key >> 4);

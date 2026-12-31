@@ -26,8 +26,13 @@ static vfat_t fat;
 static char status[64] = "PUT .VZ FILES IN /VZ200";
 static bool booted, tried, mounted;
 static bool keys_qam; // stick scheme: false QAOP+WASD, true Q/A/M/comma (keypad * toggles)
+static bool pencil_on; // Pencil II keyboard reports accepted (default off:
+                       // on a stock Coleco the scan aliases the controllers
+                       // and would phantom-type; hold keypad # to toggle, or
+                       // auto-on when the kernel finds the Pencil BIOS)
 static bool f18a; // kernel probe: fire-report bit 2 (F18A palette loaded)
 static bool rendered_once;
+static uint32_t rendered_snap_seq; // vz.snap_seq last encoded
 static int dc_state; // DC block state, avg x256
 static uint64_t vz_sched; // VZ cycle the next list starts at
 static void audio_reset(void);
@@ -504,13 +509,17 @@ static void render(void) {
   static uint8_t row[256];
   if (booted) {
     bool status_changed = strcmp(status, last_status) != 0;
-    if (!vz.vram_dirty && !status_changed && rendered_once && last_booted)
-      return; // picture unchanged: no encode work this list
-    if (vz.vram_dirty || !rendered_once || !last_booted) {
-      vz_encode_frame(&vz, frame_want, frame_want + FRAME_TABLE,
-                      vz_to_coleco);
-      vz.vram_dirty = false;
-    }
+    // Render the completed VZ frame snapshot (50 Hz), not the live
+    // latch at this list's instant: mid-frame CSS flips (raster
+    // splits) aliased against the 59.94 Hz list and shimmered
+    // (FOX FORCE FIVE film, v0.9.6).
+    if (vz.snap_seq == rendered_snap_seq && !status_changed &&
+        rendered_once && last_booted)
+      return; // no new VZ frame: no encode work this list
+    // frame_want's picture rows were encoded at the frame IRQ;
+    // here we only note the new frame and refresh the status line.
+    rendered_snap_seq = vz.snap_seq;
+    vz.vram_dirty = false;
     if (status_changed || !rendered_once || !last_booted) render_status();
     frame_dirty = true;
     snprintf(last_status, sizeof last_status, "%s", status);
@@ -536,8 +545,8 @@ static void render(void) {
   for (int i = 0; i < nbrowser && i < 14; i++)
     LINE(32 + i * 10, i == sel ? FC_LYELLOW : FC_WHITE, "%s %.36s",
          i == sel ? ">" : " ", browser[i]->label);
-  LINE(160, FC_GRAY, "Stick + fire to run, * keys %s",
-       keys_qam ? "Q/A/M/comma" : "QAOP+WASD");
+  LINE(160, FC_GRAY, "* keys %s  #hold Pencil %s",
+       keys_qam ? "Q/A/M/comma" : "QAOP+WASD", pencil_on ? "ON" : "OFF");
   LINE(180, FC_GRAY, "%.40s", status);
   #undef LINE
   for (int y = 0; y < 192; y++) {
@@ -656,9 +665,31 @@ static void apply_usb(void) {
 // matrix for a few lists, then released for a few (BASIC debounce),
 // generally -- BASIC and games alike. Mapping: ASCII as labelled
 // (lowercase types uppercase, as with USB), Return, Backspace and
-// Delete as CTRL+H, Tab as space, CTRL+letter as CTRL+letter,
+// Delete as CTRL+M+CTRL+; (VZ rubout), Tab as space, CTRL+letter as CTRL+letter,
 // arrows as Q/A/O/P, SmartKeys I-VI as 1-6; Home/Wild Card/Undo/
 // Move/Store/Insert/Print/Clear are ignored.
+//
+// Pencil II keyboard (v0.9.5): the same report slots carry a Pencil
+// key byte pos|mod<<6 (pos 0-62 in the BIOS matrix order, mod 0
+// none, 1 SHIFT, 2 CODE, 3 FUNC) with status 0 (no BIOS seen) or 3
+// (kernel found "COPYRIGHT SOUNDIC" at $01E8). The kernel scans the
+// matrix in the sample tails when no ADAM keyboard is polling
+// (ADAM status 1 takes precedence; status 2 reports are ignored
+// here, so a failed ADAM keyboard cannot phantom-type). On a stock
+// ColecoVision the matrix ports alias the controllers, so Pencil
+// reports are ignored unless pencil_on: hold keypad # about a
+// second to toggle (menu line and status line show the state), or
+// status 3 auto-enables once. Mapping below is the BIOS tables
+// (mt.u4 $19FD unshifted, $1A7B shifted, $1AF9 FUNC): letters,
+// digits and symbols as labelled, CR = Return, SHIFT+cursor-left
+// ($08) = Backspace (VZ cursor-left CTRL+M + rubout CTRL+;; CTRL+H
+// types CLS in VZ BASIC, both verified in the simulator), cursors
+// = Q/A/O/P as ADAM arrows,
+// CODE+key = CTRL+key, FUNC+L/K/J = / ? @ (no other FUNC keyword
+// codes are typed). This kernel has a Coleco header a Pencil BIOS
+// would reject direct, so the path is a PEN-621 Coleco adaptor in
+// the Pencil (pass-through unproven) or a future Pencil-header
+// kernel; no direct-boot claim.
 static int adam_status;               // 0 none, 1 ready, 2 failed
 static int adam_seq = -1;
 typedef struct { char ch; bool ctrl; } adam_ev_t;
@@ -674,7 +705,7 @@ static void adam_push(char ch, bool ctrl) {
 static void adam_decode(uint8_t b) {
   if (b >= 0x20 && b < 0x7F) adam_push((char)b, false);
   else if (b == 0x0D) adam_push('\r', false);
-  else if (b == 0x08 || b == 0x97) adam_push('H', true);
+  else if (b == 0x08 || b == 0x97) { adam_push('M', true); adam_push(';', true); }
   else if (b == 0x09) adam_push(' ', false);
   else if (b >= 1 && b <= 26) adam_push((char)('A' + b - 1), true);
   else if (b == 0xA0) adam_push('Q', false);        // arrows: QAOP
@@ -683,16 +714,74 @@ static void adam_decode(uint8_t b) {
   else if (b == 0xA1) adam_push('P', false);
   else if (b >= 0x81 && b <= 0x86) adam_push((char)('1' + b - 0x81), false);
 }
+// Pencil BIOS key tables, mt.u4 $19FD / $1A7B / $1AF9, matrix order
+// ports $F2 $EA $E6 $E3 $F0 $E8 $E4 $E1 $E0, bits 6..0.
+static const uint8_t pencil_ktab0[63] = {
+  250,248,251,246,51,50,49, 89,86,85,68,83,65,90, 54,53,55,69,88,87,81,
+  72,66,0,67,32,0,0, 249,247,0,56,48,57,45, 71,82,0,75,59,76,58,
+  84,52,0,73,80,79,13, 78,70,0,77,46,44,74, 167,0,0,160,10,161,163};
+static const uint8_t pencil_ktab2[63] = {
+  244,242,245,240,35,34,33, 89,86,85,68,83,65,90, 38,37,39,69,88,87,81,
+  72,66,0,67,32,164,0, 243,241,0,40,94,41,61, 71,82,0,75,43,76,42,
+  84,36,0,73,80,79,13, 78,70,0,77,62,60,74, 167,0,0,8,0,162,0};
+static const uint8_t pencil_ktabf[63] = {   // FUNC: BASIC keyword codes
+  0,0,0,0,178,177,176, 189,199,190,196,194,192,193, 181,180,182,186,195,185,184,
+  201,210,0,197,32,0,0, 0,0,0,183,206,204,208, 200,187,0,63,212,47,213,
+  188,179,0,205,209,207,13, 211,198,0,202,191,203,64, 167,0,0,0,0,0,0};
+static void pencil_decode(uint8_t b) {
+  int pos = b & 63, mod = b >> 6;
+  if (pos >= 63) return;
+  uint8_t code = mod == 1 ? pencil_ktab2[pos]
+               : mod == 3 ? pencil_ktabf[pos] : pencil_ktab0[pos];
+  if (mod == 2) {                                   // CODE = CTRL
+    if (code >= 0x40 && code < 0x60) adam_push((char)code, true);
+    else if (code == ';') adam_push(';', true);     // rubout
+    else if (code == 13) adam_push('\r', false);
+    return;
+  }
+  if (code >= 0x20 && code < 0x7F) adam_push((char)code, false);
+  else if (code == 13) adam_push('\r', false);
+  else if (code == 8) { adam_push('M', true); adam_push(';', true); }
+  else if (code == 160) adam_push('O', false);      // cursors: QAOP
+  else if (code == 161) adam_push('P', false);
+  else if (code == 162 || code == 10) adam_push('A', false);
+  else if (code == 163) adam_push('Q', false);
+  // 0, function keys (240-251), $A7, FUNC keyword codes: ignored
+}
+static bool pencil_bios_seen;
 static void adam_poll_input(void) {
   uint8_t hi, lo, ss;
   cvf_input2(&hi, &lo, &ss);
   adam_status = (ss >> 2) & 3;
   int seq = ss & 3;
+  if (adam_status == 3 && !pencil_bios_seen) {      // Pencil BIOS found
+    pencil_bios_seen = true;
+    if (!pencil_on) {
+      pencil_on = true;
+      snprintf(status, sizeof status, "PENCIL KB ON (BIOS FOUND)");
+      rendered_once = false;
+    }
+  }
   if (adam_seq < 0) { adam_seq = seq; return; }     // first read: sync
   if (seq != adam_seq) {
     adam_seq = seq;
     if (adam_status == 1) adam_decode((uint8_t)((hi << 4) | lo));
+    else if (pencil_on && (adam_status == 0 || adam_status == 3))
+      pencil_decode((uint8_t)((hi << 4) | lo));
   }
+}
+// Hold keypad # about a second to toggle Pencil typing. A tap stays
+// CTRL (apply_pad/apply_usb), and * stays the stick-scheme toggle.
+// Returns true on the frame it toggles.
+static int hash_held;
+static bool pencil_toggle_poll(void) {
+  if (pad.key != CVIN_HASH) { hash_held = 0; return false; }
+  if (++hash_held != 60) return false;              // ~1 s of lists
+  pencil_on = !pencil_on;
+  snprintf(status, sizeof status, "PENCIL KB %s (# HOLD = %s)",
+           pencil_on ? "ON" : "OFF", pencil_on ? "OFF" : "ON");
+  rendered_once = false;
+  return true;
 }
 static void adam_set_cur(bool down) {
   set_char(adam_cur, down);
@@ -780,6 +869,8 @@ int main(void) {
   const cvl_t *block = cvf_launch();
   const bool have_file = block && block->path[0];
   vz_init(&vz);
+  vz.enc_pattern = frame_want; vz.enc_colour = frame_want + FRAME_TABLE;
+  vz.enc_map = vz_to_coleco; // encoded at each VZ frame IRQ (vz.h)
   vfat_init(&fat, vfat_read, NULL);
   vz.sector = vfat_sector; vz.sector_ctx = &fat;
   vz.find_file = find_cb; vz.find_ctx = &fat;
@@ -800,6 +891,9 @@ int main(void) {
     if (booted && adam_status == 1 &&
         strstr(status, "USB KEYBOARD / STICK"))
       snprintf(status, sizeof status, "VZ BASIC - ADAM/USB KEYBOARD");
+    else if (booted && pencil_on && adam_status != 1 &&
+             strstr(status, "USB KEYBOARD / STICK"))
+      snprintf(status, sizeof status, "VZ BASIC - PENCIL KB ON");
     if ((fire & 4) && !f18a) { f18a = true; rendered_once = false; }
     cvin_frame(&pad, joy, fire, key);
     cvin_update(&pad);
@@ -856,7 +950,9 @@ int main(void) {
           rendered_once = false; vz_time = 0; next_irq = 3580000 / 50;
           audio_reset();
           snprintf(status, sizeof status, "%s", adam_status == 1
-              ? "VZ BASIC - ADAM/USB KEYBOARD" : "VZ BASIC - USB KEYBOARD / STICK");
+              ? "VZ BASIC - ADAM/USB KEYBOARD"
+              : pencil_on ? "VZ BASIC - PENCIL KB ON"
+                          : "VZ BASIC - USB KEYBOARD / STICK");
           cvf_note("VZ200: BASIC");
         } else if (!booted)
           snprintf(status, sizeof status, "%d FILES, %d PROGRAMS IN /VZ200",
@@ -866,6 +962,7 @@ int main(void) {
       }
     }
     if (booted) {
+      pencil_toggle_poll();
       if (cvin_key(&pad) == CVIN_STAR) {
         keys_qam = !keys_qam;
         snprintf(status, sizeof status, "KEYS %s (* TOGGLES)",
@@ -882,9 +979,11 @@ int main(void) {
         const int k = cvin_key(&pad);
         if (pressed & CVIN_DOWN) sel = (sel + 1) % nbrowser;
         if (pressed & CVIN_UP) sel = (sel + nbrowser - 1) % nbrowser;
+        pencil_toggle_poll();               // hold #: Pencil KB on/off
         if (k == CVIN_STAR) { keys_qam = !keys_qam; rendered_once = false; }
-        else if ((pressed & CVIN_FIRE_L) || k >= 0) boot_entry(browser[sel]);
-        while (adam_qh != adam_qt) {        // ADAM arrows/Return in menu
+        else if ((pressed & CVIN_FIRE_L) ||
+                 (k >= 0 && k != CVIN_HASH)) boot_entry(browser[sel]);
+        while (adam_qh != adam_qt) {        // ADAM/Pencil arrows+Return
           char ch = adam_q[adam_qh].ch;
           adam_qh = (adam_qh + 1) & 31;
           if (ch == 'A' && sel < nbrowser - 1) sel++;

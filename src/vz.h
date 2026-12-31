@@ -26,6 +26,22 @@ typedef struct {
   uint64_t speaker_take_cycle; int64_t speaker_take_area;
   bool vram_dirty;                 // VRAM or latch changed since render
   int frame; bool vsync_bit;
+  // Completed-frame rendering: latch (mode/CSS bits) timeline of
+  // the current frame, encoded into the caller's pattern/colour
+  // tables at the frame IRQ, each row with the latch in force at
+  // that row. Games flip CSS mid-frame for raster splits (FOX
+  // FORCE FIVE: 4 flips a frame, CSS1 ~22% of it); rendering the
+  // live latch at an arbitrary 59.94 Hz list instant aliased
+  // against the VZ's 50 Hz frame and shimmered magenta bands
+  // (v0.9.6 fix). No VRAM snapshot copy: RAM is too tight.
+  uint64_t frame_start_cycle;
+  uint8_t frame_latch0;            // latch bits 0x18 at frame start
+  uint16_t latch_off[160];         // transition offset in frame, cycles/4
+  uint8_t latch_val[160];          // latch bits 0x18 after it
+  int latch_n;
+  uint32_t snap_seq;               // ++ each completed frame
+  uint8_t *enc_pattern, *enc_colour; // encode target, or NULL
+  const uint8_t *enc_map;
   // BennVenn
   uint8_t bv_rammap, bv_cfg, bv_ctrl; // ports 55,56,58
   uint8_t dos_bank; // $4000 SRAM bank: port55 bit1 or port58 bit1, last write wins

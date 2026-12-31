@@ -14,6 +14,8 @@ void vz_reset(vz_t *v){
   v->latch=0; v->speaker=false; v->speaker_level=0; v->speaker_area=0;
   v->speaker_area_cycle=v->speaker_take_cycle=v->cycles; v->speaker_take_area=0;
   v->vram_dirty=true; v->bv_rammap=0; v->bv_cfg=0xFF; v->bv_ctrl=0; v->dos_bank=0;
+  v->frame_start_cycle=v->cycles; v->frame_latch0=0; v->latch_n=0;
+  v->snap_seq++;
   v->spi_cmdlen=0; v->spi_outlen=v->spi_outpos=0; v->spi_state=0; v->spi_last=0xFF;
   if(!v->rom_loaded){ // HLE stub: RETs, RST38 = EI;RET, boot = HALT loop
     memset(v->rom,0xC9,sizeof v->rom);
@@ -50,6 +52,11 @@ void vz_write(vz_t *v,uint16_t a,uint8_t x){
   if(a<0x6800){ v->dos[v->dos_bank&1][a-0x4000]=x; return; } // SRAM write always (BennVenn)
   if(a<0x7000){
     if(x!=v->latch) v->vram_dirty=true; // mode/colour-set may change
+    if(((x^v->latch)&0x18) && v->latch_n<160){
+      uint64_t off=(v->cycles-v->frame_start_cycle)/4;
+      v->latch_off[v->latch_n]=(uint16_t)(off>0xFFFF?0xFFFF:off);
+      v->latch_val[v->latch_n++]=(uint8_t)(x&0x18);
+    }
     v->latch=x;
     // Speaker is differential: bit0 and bit5 drive opposite ends.
     // Level = bit0-bit5. Toggling 0x01<->0x20 (BASIC SOUND, most
@@ -259,6 +266,9 @@ int vz_key_for_char_shift(char ch,int *row,int *col,int *shift){
 int vz_key_for_char(char ch,int *row,int *col){
   int shift; return vz_key_for_char_shift(ch,row,col,&shift);
 }
+static void encode_common(const uint8_t *vram,const uint8_t *row_latch,
+                          uint8_t latch_const,uint8_t *pattern,
+                          uint8_t *colour,const uint8_t colour_map[11]);
 // ---- MC6847 rendering to 256x192 ----
 // 5x7 font for codes 32..95 (VZ alpha code &63: <32 means +64)
 static const uint8_t font5x7[][5]={
@@ -343,7 +353,31 @@ void vz_render_row(vz_t *v,int y,uint8_t *out){
     }
   }
 }
-void vz_frame_irq(vz_t *v){ v->irq_pending=true; v->vsync_bit=!v->vsync_bit; v->frame++; }
+void vz_frame_irq(vz_t *v){
+  // Encode the frame that just ended, each row with the latch in
+  // force at that row's centre (frame period 71600 cycles mapped
+  // over 192 rows after ~1000 cycles of blanking; split position
+  // approximate, but stable frame to frame, which is the point --
+  // without the blanking offset FOX FORCE FIVE's first row caught
+  // the CSS1 it holds through vsync). See vz.h.
+  if(v->enc_pattern){
+    uint8_t row_latch[176];
+    uint8_t latch=v->frame_latch0;
+    int t=0;
+    for(int y=0;y<176;y++){
+      int vy=y*192/176;
+      uint32_t off=(uint32_t)((1000+(vy*2+1)*71600/384)/4); // cycles/4
+      while(t<v->latch_n && v->latch_off[t]<=off) latch=v->latch_val[t++];
+      row_latch[y]=latch;
+    }
+    encode_common(&v->ram[0x7000],row_latch,0,
+                  v->enc_pattern,v->enc_colour,v->enc_map);
+  }
+  v->snap_seq++;
+  v->frame_start_cycle=v->cycles;
+  v->frame_latch0=(uint8_t)(v->latch&0x18); v->latch_n=0;
+  v->irq_pending=true; v->vsync_bit=!v->vsync_bit; v->frame++;
+}
 void vz_run_cycles(vz_t *v,int budget){
   while(budget>0) budget-=vz_step(v);
 }
@@ -393,18 +427,20 @@ static void seg_fg_bg(uint8_t pattern,uint8_t fg,uint8_t bg,
   *bits=invert?(uint8_t)~pattern:pattern;
   *col=(uint8_t)(((c1==1?0:c1)<<4)|(c2==1?0:c2));
 }
-void vz_encode_frame(vz_t *v,uint8_t *pattern,uint8_t *colour,
-                     const uint8_t colour_map[11]){
-  bool css=(v->latch&0x10)!=0;
-  if(v->latch&8){ // MODE1 128x64 2bpp
-    static const uint8_t set0[4]={1,2,3,4},set1[4]={5,6,7,8};
-    const uint8_t *set=css?set1:set0;
-    uint8_t cmap[4]; for(int i=0;i<4;i++) cmap[i]=colour_map[set[i]];
-    // Per-byte lookup: pattern|colour<<8 for all 256 VZ bytes in this
-    // colour set, built once per set (seg2 per segment was 25% of a
-    // list in armcount). Colour map is fixed by the caller.
-    static uint16_t tab[2][256]; static bool tab_built[2];
+// Encode 176 rows from VRAM (2048 bytes at $7000). row_latch[y]
+// (bits 0x18) picks mode/CSS per row for raster splits; NULL uses
+// latch_const for every row (live encode, host tests).
+static void encode_common(const uint8_t *vram,const uint8_t *row_latch,
+                          uint8_t latch_const,uint8_t *pattern,
+                          uint8_t *colour,const uint8_t colour_map[11]){
+  static const uint8_t set0[4]={1,2,3,4},set1[4]={5,6,7,8};
+  static const uint8_t sg[8]={1,2,3,4,5,6,7,8};
+  static uint16_t tab[2][256]; static bool tab_built[2];
+  static uint16_t tab0[2][256][12]; static bool tab0_built[2];
+  for(int css=0;css<2;css++){
     if(!tab_built[css]){
+      const uint8_t *set=css?set1:set0;
+      uint8_t cmap[4]; for(int i=0;i<4;i++) cmap[i]=colour_map[set[i]];
       for(int b=0;b<256;b++){
         uint8_t c[4]={cmap[b>>6],cmap[(b>>4)&3],cmap[(b>>2)&3],cmap[b&3]};
         uint8_t bits,col; seg2(c,&bits,&col);
@@ -412,56 +448,58 @@ void vz_encode_frame(vz_t *v,uint8_t *pattern,uint8_t *colour,
       }
       tab_built[css]=true;
     }
-    for(int y=0;y<176;y++){
+    if(!tab0_built[css]){
+      uint8_t bg=colour_map[css?10:9], fg=colour_map[css?8:1];
+      for(int cell=0;cell<256;cell++) for(int py=0;py<12;py++){
+        uint8_t pb,cb;
+        if(cell&0x80){
+          uint8_t c=colour_map[sg[(cell>>4)&7]];
+          int lb=(py>=6)?1:3, rb=(py>=6)?0:2;
+          uint8_t lc=(cell&(1u<<lb))?c:bg, rc=(cell&(1u<<rb))?c:bg;
+          if(lc==rc){ pb=0; cb=(uint8_t)(((lc==1?0:lc)<<4)|(lc==1?0:lc)); }
+          else {
+            int c1=lc<rc?lc:rc, c2=lc<rc?rc:lc;
+            pb=(uint8_t)(lc==c1?0xF0:0x0F);
+            cb=(uint8_t)(((c1==1?0:c1)<<4)|(c2==1?0:c2));
+          }
+        } else {
+          int code=cell&0x3F; int ch=code<32?code+64:code;
+          bool inv=(cell&0x40)!=0;
+          uint8_t pat=0;
+          if(py>=2&&py<=8)
+            for(int px=1;px<=5;px++)
+              if((font5x7[ch-32][px-1]>>(py-2))&1) pat|=(uint8_t)(0x80>>px);
+          if(inv) pat=(uint8_t)~pat;
+          seg_fg_bg(pat,fg,bg,&pb,&cb);
+        }
+        tab0[css][cell][py]=pb|(cb<<8);
+      }
+      tab0_built[css]=true;
+    }
+  }
+  for(int y=0;y<176;y++){
+    uint8_t latch=row_latch?row_latch[y]:latch_const;
+    int css=(latch&0x10)?1:0;
+    int base=(y/8*32)*8+(y&7);
+    if(latch&8){ // MODE1 128x64 2bpp
       int sy=(y*192/176)/3; if(sy>63)sy=63;
-      const uint8_t *row=&v->ram[0x7000+sy*32];
-      int base=(y/8*32)*8+(y&7);
+      const uint8_t *row=&vram[sy*32];
       for(int tx=0;tx<32;tx++){
         uint16_t e=tab[css][row[tx]];
         pattern[base+tx*8]=(uint8_t)e;
         colour[base+tx*8]=(uint8_t)(e>>8);
       }
-    }
-    return;
-  }
-  // MODE0 text/SG4
-  uint8_t bg=colour_map[css?10:9], fg=colour_map[css?8:1];
-  static const uint8_t sg[8]={1,2,3,4,5,6,7,8};
-  static uint16_t tab0[2][256][12]; static bool tab0_built[2];
-  if(!tab0_built[css]){
-    for(int cell=0;cell<256;cell++) for(int py=0;py<12;py++){
-      uint8_t pb,cb;
-      if(cell&0x80){
-        uint8_t c=colour_map[sg[(cell>>4)&7]];
-        int lb=(py>=6)?1:3, rb=(py>=6)?0:2;
-        uint8_t lc=(cell&(1u<<lb))?c:bg, rc=(cell&(1u<<rb))?c:bg;
-        if(lc==rc){ pb=0; cb=(uint8_t)(((lc==1?0:lc)<<4)|(lc==1?0:lc)); }
-        else {
-          int c1=lc<rc?lc:rc, c2=lc<rc?rc:lc;
-          pb=(uint8_t)(lc==c1?0xF0:0x0F);
-          cb=(uint8_t)(((c1==1?0:c1)<<4)|(c2==1?0:c2));
-        }
-      } else {
-        int code=cell&0x3F; int ch=code<32?code+64:code;
-        bool inv=(cell&0x40)!=0;
-        uint8_t pat=0;
-        if(py>=2&&py<=8)
-          for(int px=1;px<=5;px++)
-            if((font5x7[ch-32][px-1]>>(py-2))&1) pat|=(uint8_t)(0x80>>px);
-        if(inv) pat=(uint8_t)~pat;
-        seg_fg_bg(pat,fg,bg,&pb,&cb);
+    } else { // MODE0 text/SG4
+      int vy=y*192/176, cy=vy/12, py=vy%12;
+      for(int cx=0;cx<32;cx++){
+        uint16_t e=tab0[css][vram[cy*32+cx]][py];
+        pattern[base+cx*8]=(uint8_t)e;
+        colour[base+cx*8]=(uint8_t)(e>>8);
       }
-      tab0[css][cell][py]=pb|(cb<<8);
-    }
-    tab0_built[css]=true;
-  }
-  for(int y=0;y<176;y++){
-    int vy=y*192/176, cy=vy/12, py=vy%12;
-    int base=(y/8*32)*8+(y&7);
-    for(int cx=0;cx<32;cx++){
-      uint16_t e=tab0[css][v->ram[0x7000+cy*32+cx]][py];
-      pattern[base+cx*8]=(uint8_t)e;
-      colour[base+cx*8]=(uint8_t)(e>>8);
     }
   }
+}
+void vz_encode_frame(vz_t *v,uint8_t *pattern,uint8_t *colour,
+                     const uint8_t colour_map[11]){
+  encode_common(&v->ram[0x7000],NULL,v->latch,pattern,colour,colour_map);
 }

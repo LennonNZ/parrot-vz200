@@ -12,10 +12,25 @@ made or approved by them.
 
 - ADAM keyboard (real ADAM only, v0.9.3): full VZ keyboard in BASIC
   and games; arrows = Q/A/O/P, SmartKeys I-VI = 1-6, Backspace/Delete
-  = CTRL+H, CTRL+letter = CTRL+letter. Menu: arrows + Return.
-  Lowercase types uppercase, as with USB. The kernel initialises
-  AdamNet itself at start-up (EOS never runs in ColecoVision mode);
-  on a stock ColecoVision nothing changes.
+  = VZ rubout (CTRL+M then CTRL+;; CTRL+H types CLS), CTRL+letter =
+  CTRL+letter. Menu: arrows + Return. Lowercase types uppercase, as
+  with USB. The kernel initialises AdamNet itself at start-up (EOS
+  never runs in ColecoVision mode); on a stock ColecoVision nothing
+  changes. ADAM takes precedence over the Pencil scan below.
+- Pencil II keyboard (v0.9.5, experimental): the built-in keyboard
+  types into VZ BASIC and games — letters/digits/symbols as
+  labelled, CR = Return, SHIFT+cursor-left = Backspace, cursors =
+  Q/A/O/P, CODE+key = CTRL+key, FUNC+L/K/J = / ? @ (other FUNC
+  keyword codes are not typed). **Off by default**: on a stock
+  ColecoVision the matrix ports alias the controllers and would
+  phantom-type, so hold Coleco keypad `#` about a second to toggle
+  it (menu and status lines show `PENCIL KB ON/OFF`); if the kernel
+  finds the Pencil BIOS string at start-up it turns on by itself.
+  Menu: cursor up/down + CR. **This kernel has a Coleco header a
+  Pencil BIOS would reject direct** — the realistic path is a
+  PEN-621 Coleco adaptor in the Pencil (I/O pass-through unproven)
+  or a future Pencil-header kernel. No direct-boot claim. One key
+  at a time, no auto-repeat; SHIFT+CODE reads as FUNC.
 - USB keyboard (powered hub): full VZ keyboard; arrows follow the
   stick scheme below
 - Coleco stick / USB arrows: keypad `*` toggles scheme (v0.9.4) —
@@ -26,7 +41,8 @@ made or approved by them.
   Down, so a W/A/S/D-only game loses stick-Left; USB 'A' still works
 - Left fire: space
 - Right fire: return
-- Coleco keypad: digits, `*` shift, `#` ctrl
+- Coleco keypad: digits, `*` shift (tap also toggles stick scheme),
+  `#` ctrl (hold ~1 s toggles Pencil keyboard, above)
 - RESET, or both fire + `*` held 2 seconds: back to menu
 
 ## Install
@@ -111,8 +127,10 @@ HALCYON loader expects. A real `VZDOS.VZ` is not run.
 - No BASIC ROM bundled; F0 BASIC programs need your own ROM (above).
 - Video is frame-based: MC6847 MODE 0 text/semigraphics and MODE 1
   128x64, both colour sets, scaled to Coleco 256x176 with two
-  colours per 8-pixel segment. Mid-frame latch changes (VZANITY's
-  trick) are not reproduced.
+  colours per 8-pixel segment. Mid-frame latch changes are
+  reproduced per row from the completed frame's latch timeline
+  (v0.9.6; split position approximate), but VRAM is read at frame end,
+  so mid-frame VRAM rewrites are not.
 - Sound is the real speaker waveform sampled at 10,749 Hz
   through the PSG-as-DAC kernel sample stream (v0.9.0, from
   YARG v0.24.0): 180 samples a list, every sample exactly 333 T,
@@ -511,3 +529,57 @@ as given (indexes once, Stage 1 steer/fire/wingmate in Q/A/M/comma,
 no pause on Right, no wingmate call on Up; deliberate fire2 calls
 one). Videos + screenshots in screenshots/reconcile-v094/.
 Real ADAM / real-cart test is Craig's.
+
+## v0.9.5 (Pencil II keyboard, experimental)
+
+The kernel now also scans the Hanimex Pencil II built-in keyboard
+(BIOS mt.u4 scan $1999: key mode OUT ($80), matrix ports $F2 $EA
+$E6 $E3 $F0 $E8 $E4 $E1 bits 6..0 active low, OUT ($C0) then $E0
+cursor row, modifiers $E3 bit4 SHIFT / bit1 CODE / bit0 FUNC, 63
+positions) in the sample-stream tails when no ADAM keyboard is
+polling — ADAM takes precedence. Two rows a list over five lists,
+decoded through per-row tables at $8700 (row 3's table ORs the
+modifier bits), one event per press reported as pos|mod<<6 in the
+same controller-2 slots as ADAM, status 3 when the Pencil BIOS
+string "COPYRIGHT SOUNDIC" is found at $01E8 at start-up (which
+also skips the ADAM port $7F probe entirely; $7F is Pencil FDC
+territory). The plugin decodes with the BIOS tables ($19FD/$1A7B/
+$1AF9) into the same held-6/released-6 queue as ADAM. Pencil
+reports are gated off by default (stock Coleco: the ports alias
+the controllers and phantom-type): hold keypad `#` ~1 s to toggle,
+menu/status lines show the state, status 3 auto-enables once.
+Backspace is VZ cursor-left + rubout (CTRL+M, CTRL+;) — the ADAM
+Backspace mapping was corrected the same way (CTRL+H types CLS in
+VZ BASIC; both verified in the simulator).
+
+Honest limits: **direct boot in a Pencil will not work** — this
+kernel's Coleco $55AA header is rejected by the Pencil BIOS, which
+wants COPYRIGHT SOUNDIC at $8000 / JP $8011. The intended path is
+a PEN-621 Coleco adaptor in the Pencil, whose I/O pass-through for
+the matrix ports is inferred, unproven; or a future Pencil-header
+kernel variant. If the adaptor hides the BIOS, auto-enable won't
+fire and the `#` hold is the way in. The start-up SGM probe
+(ports $50-$52) and, when no Pencil BIOS is visible, the ADAM
+probe (port $7F writes) still run before any Pencil enable —
+their effect through a PEN-621 is unknown. No-key sample tails
+stay 330-333 T and lists back to back 59940 T; a list that
+finalises/reports a Pencil key runs longer in that tail (as the
+ADAM harvest already did). Two keys in different matrix rows OR
+to a wrong position; SHIFT+CODE reads as FUNC (BIOS caps toggle
+not done); function keys and FUNC keyword codes are ignored.
+
+Tested v0.9.5, simulator --headless --strict with scripted Pencil
+bytes (pencilkey=, status 0 = adaptor/no BIOS): hold `#` enables
+(status "PENCIL KB ON"), BASIC PRINT 2+4, SHIFT+cursor-left
+rubout, 3 -> PRINT 2+3 = 5; PRINT 6, FUNC+L (/), 2 -> 3;
+10 PRINT "PENCIL OK", RUN -> PENCIL OK. Gate test: same bytes
+without enabling type nothing. Auto test: pencilstatus=3 enables
+without `#`, PRINT 2+3 = 5. Menu test (no ROM card): hold `#`,
+cursor-down + CR boots the second entry. Regression, all
+--strict, lists 59940 T constant: scripted ADAM BASIC (PRINT 2+3
+= 5, RUN -> ADAM OK), OCTO, VZTYPE with keypad `*` Fox toggle
+(KEYS Q/A/M/COMMA). Video + screenshots + scripts + logs in
+screenshots/pencil-v095/. The simulator does not execute the
+kernel, so the matrix scan itself is verified only by assembly
+plus a host check of the decode tables/encoding for every
+position and modifier; real Pencil / PEN-621 test is Craig's.
