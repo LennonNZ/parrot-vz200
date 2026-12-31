@@ -10,7 +10,7 @@
 #include "cvinput.h"
 #include "cvsd.h"
 #include "cvusb.h"
-#include "vzkernel.h" // gbkernel + F18A probe/palette (src/kernel.asm)
+#include "vzkernel.h" // gbkernel + sample stream + F18A (src/kernel.asm)
 #include "handoff.h"
 #include "frame.h"
 #include "vz.h"
@@ -285,8 +285,8 @@ static uint32_t ix_checksum(const uint8_t *p, uint32_t n) {
 static void pump_progress(const char *verb, const char *name, int pct) {
   snprintf(status, sizeof status, "%s %.28s %d%%", verb, name, pct);
   render();
-  static uint16_t silent[FRAME_SAMPLES];
-  for (int k = 0; k < FRAME_SAMPLES; k++) silent[k] = 256;
+  static uint8_t silent[FRAME_SAMPLES];
+  for (int k = 0; k < FRAME_SAMPLES; k++) silent[k] = PCM_REST;
   size_t len = frame_build_sample_list(list, silent);
   while (!cvf_publish(list, len)) cvf_task(time_us_32());
   cvf_task(time_us_32());
@@ -617,36 +617,23 @@ static void apply_usb(void) {
   if (vz_key_for_char(2, &r, &c))
     vz_set_key(&vz, r, c, usb_ctrl || pad.key == CVIN_HASH);
 }
-// Real speaker waveform (v0.4.0): run the VZ in slices, average the
-// signed speaker level, play it through the PSG-as-DAC in
-// back-to-back lists (frame.h). The old edge-count tone was wrong
-// twice over: toggling 0x01<->0x20 counted no edges, and one pitch
-// a frame cannot carry PWM/sample music.
-//
-// v0.8.0 static fix (DSP half; frame.h has the DAC/timing half):
-//  * Anti-alias FIR instead of one box average a sample. The box
-//    (sinc, -13 dB sidelobes) folded square harmonics and
-//    VZANITY's 31 kHz PWM into the audio band as hiss. Now the
-//    level is area-averaged 4x a sample and decimated through a
-//    25-tap Blackman windowed sinc (fc 2.6 kHz at the 23.1 kHz
-//    sub-rate: -0.3 dB at 1 kHz, -2.5 dB at 2 kHz, -16 dB at
-//    3.5 kHz, -59 dB at 5 kHz), so alias products land far below
-//    the signal instead of beside it.
-//  * The DC block was asymmetric: dc += (avg-dc)>>6 never rises
-//    for a difference under 64 but always falls, so a +-200 sine
-//    came out mean +31, peaks +234/-171, and idle at +256 settled
-//    63 high while idle at -256 settled at 0 -- distortion and a
-//    polarity-dependent offset. Now fractional and symmetric.
-//  * Slices run to absolute cycle targets. vz_run_cycles
-//    overshoots each slice by up to an instruction, which at
-//    100 slices a list ran the VZ ~0.8% fast and would have been
-//    ~3% at 400; targets carry the overshoot instead.
-static uint16_t levels[FRAME_SAMPLES];
+// Real speaker waveform: run the VZ in slices, average the signed
+// speaker level, play it through the kernel sample stream
+// (frame.h) at 10,749 samples/s (v0.9.0, the YARG v0.24 fix;
+// v0.8.0 was 5,783/s with a boundary hold). Level is
+// area-averaged 2x a sample (21,498 Hz sub-rate, 360 slices a
+// list, near v0.8's 400) and decimated through a 25-tap Blackman
+// windowed sinc, fc 4.6 kHz (-0.2 dB at 3 kHz, -2.4 dB at 4 kHz,
+// -72 dB at 7 kHz), so square harmonics and VZANITY's 31 kHz PWM
+// do not fold into the audio band. Symmetric fractional DC block
+// (v0.8.0). Slices run to absolute cycle targets so instruction
+// overshoot does not run the VZ fast.
+static uint8_t levels[FRAME_SAMPLES];
 static int16_t sub_hist[25];
 static int sub_pos;
 static const int16_t fir[25] = {
-    0, 6, 20, 6, -100, -321, -527, -383, 509, 2295, 4602, 6588, 7378,
-    6588, 4602, 2295, 509, -383, -527, -321, -100, 6, 20, 6, 0};
+    0, 5, 22, -35, -165, 5, 578, 426, -1293, -2093, 2038, 9884,
+    14024, 9884, 2038, -2093, -1293, 426, 578, 5, -165, -35, 22, 5, 0};
 static void audio_reset(void) {
   dc_state = 0;
   sub_pos = 0;
@@ -654,35 +641,34 @@ static void audio_reset(void) {
   vz_sched = vz.cycles;
 }
 static void run_list_samples(void) {
-  // VZ cycles in one list period (61899 Coleco cycles at
-  // 3579545 Hz, VZ at 3.58 MHz), split over 400 sub-slices
-  const int total = 61907;
+  // VZ cycles in one list period: 180*333 Coleco cycles at
+  // 3579545 Hz, VZ at 3.58 MHz = 59,948, split over 360 slices.
+  const int total = 59948;
   const uint64_t base = vz_time;
   for (int k = 0; k < FRAME_SAMPLES; k++) {
-    int avg = 0;
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < 2; j++) {
       const uint64_t target =
-          vz_sched + (uint64_t)total * (4 * k + j + 1) / 400;
-      vz_time = base + (uint64_t)total * (4 * k + j + 1) / 400;
-      if (vz_time >= next_irq) {  // VZ frame interrupt is 50 Hz
+          vz_sched + (uint64_t)total * (2 * k + j + 1) / 360;
+      vz_time = base + (uint64_t)total * (2 * k + j + 1) / 360;
+      if (vz_time >= next_irq) {
         vz_frame_irq(&vz);
         next_irq += 3580000 / 50;
         if (next_irq <= vz_time) next_irq = vz_time + 3580000 / 50;
       }
       if (target > vz.cycles)
         vz_run_cycles(&vz, (int)(target - vz.cycles));
-      sub_hist[sub_pos] = (int16_t)vz_speaker_take(&vz); // -256..256
+      sub_hist[sub_pos] = (int16_t)vz_speaker_take(&vz);
       sub_pos = (sub_pos + 1) % 25;
     }
     int acc = 0;
     for (int t = 0; t < 25; t++)
       acc += fir[t] * sub_hist[(sub_pos + t) % 25];
-    avg = (acc + 16384) >> 15;
-    int diff = avg * 256 - dc_state;      // ~14 Hz DC block (piezo)
-    dc_state += diff >= 0 ? (diff + 32) >> 6 : -((-diff + 32) >> 6);
+    int avg = (acc + 16384) >> 15;
+    int diff = avg * 256 - dc_state;      // ~13 Hz DC block
+    dc_state += diff >= 0 ? (diff + 64) >> 7 : -((-diff + 64) >> 7);
     int out = avg - (dc_state >> 8);
-    int level = 256 + out * 220 / 256;
-    levels[k] = (uint16_t)(level < 0 ? 0 : level > 511 ? 511 : level);
+    int level = PCM_REST + out * 110 / 256;
+    levels[k] = (uint8_t)(level < 0 ? 0 : level > 255 ? 255 : level);
   }
   vz_sched += total;
   vz_time = base + total;
@@ -782,7 +768,7 @@ int main(void) {
       apply_usb();
       run_list_samples();
     } else {
-      for (int k = 0; k < FRAME_SAMPLES; k++) levels[k] = 256;
+      for (int k = 0; k < FRAME_SAMPLES; k++) levels[k] = PCM_REST;
       if (mounted && nbrowser) {
         const uint8_t pressed = cvin_pressed(&pad);
         const int k = cvin_key(&pad);

@@ -9,7 +9,15 @@
 // which reloads from 16, 32 or 64, or follows tone 2. Volumes are 2 dB a
 // step, 15 off. Each output is 0 or its level, as on the chip, and the mix
 // goes through a DC block, as the console's own coupling capacitor does.
-// The samples are box-filtered from the chip's rate.
+// Before sampling, the mix is low-passed at the chip's tick rate
+// (4th-order Butterworth, 14 kHz, about a TV's audio bandwidth).
+// The old render box-filtered over the 4-5 ticks in an output
+// sample, which aliased the sample-playback carrier -- three tones
+// parked at a period of 1 flip at 111.9 kHz -- down into 8-16 kHz
+// hiss louder than a quiet passage: most of the "static" in WAV and
+// video captures was that alias, which a real TV's audio path
+// filters out. The low-pass keeps the carrier's mean (the DAC
+// level) and removes the alias.
 #include "sim.h"
 
 #include <math.h>
@@ -23,6 +31,19 @@ void sim_psg_init(psg_t *p, int rate) {
     for (int i = 0; i < 15; i++) p->level[i] = (float)pow(10.0, -0.1 * i);
     p->level[15] = 0;
     p->count[0] = p->count[1] = p->count[2] = p->count[3] = 1;
+    // anti-alias low-pass coefficients, at the tick rate
+    double fc = 14000.0;
+    if (fc > 0.42 * rate) fc = 0.42 * rate;
+    const double q[2] = {0.5412, 1.3065};   // Butterworth 4th order
+    for (int i = 0; i < 2; i++) {
+        double w = 2.0 * 3.14159265358979 * fc / (PSG_CLOCK / 16.0);
+        double alpha = sin(w) / (2.0 * q[i]), cw = cos(w), a0 = 1.0 + alpha;
+        p->lp_cf[i][0] = (float)((1.0 - cw) / 2.0 / a0);
+        p->lp_cf[i][1] = (float)((1.0 - cw) / a0);
+        p->lp_cf[i][2] = p->lp_cf[i][0];
+        p->lp_cf[i][3] = (float)(-2.0 * cw / a0);
+        p->lp_cf[i][4] = (float)((1.0 - alpha) / a0);
+    }
 }
 
 void sim_psg_write(psg_t *p, uint8_t b) {
@@ -62,13 +83,19 @@ void sim_psg_render(psg_t *p, int16_t *out, int n) {
         p->frac += p->ticks_per_sample;
         int ticks = (int)p->frac;
         p->frac -= ticks;
-        float sum = 0;
         for (int k = 0; k < ticks; k++) {
             tick(p);
-            sum += (p->out[0] ? p->level[p->vol[0]] : 0) + (p->out[1] ? p->level[p->vol[1]] : 0) +
-                   (p->out[2] ? p->level[p->vol[2]] : 0) + (p->lfsr & 1 ? p->level[p->vol[3]] : 0);
+            float v = (p->out[0] ? p->level[p->vol[0]] : 0) + (p->out[1] ? p->level[p->vol[1]] : 0) +
+                      (p->out[2] ? p->level[p->vol[2]] : 0) + (p->lfsr & 1 ? p->level[p->vol[3]] : 0);
+            for (int j = 0; j < 2; j++) {
+                float *st = p->lp_st[j], *cf = p->lp_cf[j];
+                float yv = cf[0] * v + cf[1] * st[0] + cf[2] * st[1] -
+                           cf[3] * st[2] - cf[4] * st[3];
+                st[1] = st[0]; st[0] = v; st[3] = st[2]; st[2] = yv; v = yv;
+            }
+            p->lp_y = v;
         }
-        const float x = ticks ? sum / (float)ticks : p->last_x;
+        const float x = p->lp_y;
         const float y = x - p->last_x + 0.9995f * p->last_y;     // the DC block
         p->last_x = x;
         p->last_y = y;

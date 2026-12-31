@@ -101,15 +101,15 @@ HALCYON loader expects. A real `VZDOS.VZ` is not run.
   128x64, both colour sets, scaled to Coleco 256x176 with two
   colours per 8-pixel segment. Mid-frame latch changes (VZANITY's
   trick) are not reproduced.
-- Sound is the real speaker waveform sampled at about 5,783 Hz
-  through the PSG-as-DAC (back-to-back lists, examples/samples):
-  the signed differential level (latch bit0 - bit5), area-averaged
-  4x a sample and FIR anti-alias filtered (fc 2.6 kHz). Above
-  about 2.9 kHz it rolls off, so 31 kHz sample tricks (VZANITY)
-  will not sound exact. The parked period-1 DAC carrier
-  (111.9 kHz) is inherent while sound plays and aliases to
-  15.86 kHz in 48 kHz captures; in silence a faded gate removes
-  it. See v0.8.0 below for the static measurements.
+- Sound is the real speaker waveform sampled at 10,749 Hz
+  through the PSG-as-DAC kernel sample stream (v0.9.0, from
+  YARG v0.24.0): 180 samples a list, every sample exactly 333 T,
+  lists running into each other with no boundary hold. The signed
+  differential level (latch bit0 - bit5) is area-averaged 2x a
+  sample and FIR anti-alias filtered (fc 4.6 kHz). 31 kHz sample
+  tricks (VZANITY) still will not sound exact. In silence a faded
+  gate removes the parked carrier. Picture is 704 bytes a list
+  (was 870), so heavy frames converge a little slower.
 - Keyboard matrix positions for a few keys are inferred from manual
   tables; letters/digits/space/return/shift/ctrl are the tested set.
 - Virtual-card writes are dropped. DOS HLE covers $5F00/$5F03 only;
@@ -412,3 +412,28 @@ OCTO 20 s, VZANITY zip 30 s (fire starts), BASIC 20 s (SOUND
 at boot unchanged (OCTO 26, VZANITY 36, BASIC 25, all boot
 scan). F18A and keyboard paths untouched. Host/simulator
 tested only; real-cart static verdict is Craig's.
+
+## v0.9.0 (kernel sample stream, YARG audio fix)
+
+The YARG v0.24.0 audio fix applied here: custom kernel command 4
+sample stream (176 picture slots + 4 tail slots, 333 T a sample,
+10,749 samples/s, gapless between lists; v0.8.0 was 100 samples
+at 5,783/s with a 933 T boundary hold once a list), the movie
+player's 256 DAC levels (src/pcm_table.h, tone 2 first), speaker
+level area-averaged 2x and FIR anti-aliased at fc 4.6 kHz
+(-0.2 dB at 3 kHz, -72 dB at 7 kHz), symmetric DC block and the
+v0.8.0 faded idle gate kept. F18A palette/probe kept; SGM AY is
+probed by the kernel and muted in the tail (no AY sound used).
+Simulator model updated to match (test/host/host.c stream model,
+sim/psg.c anti-alias low-pass, both from YARG).
+
+Tested v0.9.0, simulator --headless --strict, Craig's files as
+given on a realistic card: OCTO 20 s, VZTYPE 28 s (fire starts),
+VZANITY zip 60 s (cached index, fire starts demo), BASIC 20 s
+(PRINT 2+3), HALCYON zip first launch indexes + 180 s, cached
+100 s. All strict-clean, lists a constant 59,940 T, repeated
+lists only at boot scan / HALCYON streaming. Audio peak 0.309,
+no clipping; active seconds OCTO 19/19, VZTYPE 11/27, VZANITY
+53/59, HALCYON 88/99, BASIC 3/19. Videos + WAVs + screenshots
+in screenshots/audio-v090/. RAM 3,128 bytes free. Host/simulator
+tested only; real-cart verdict is Craig's.

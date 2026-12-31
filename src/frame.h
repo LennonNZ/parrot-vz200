@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "dac3.h"
+#include "pcm_table.h"
 
 // Coleco colours (same numbering as the SDK canvas, vdp.h)
 enum { FC_BLACK = 1, FC_MGREEN, FC_LGREEN, FC_DBLUE, FC_LBLUE, FC_DRED,
@@ -174,66 +174,21 @@ static inline size_t frame_build_list(uint8_t *list, const uint8_t psg[10]) {
 static const uint8_t frame_psg_silence[10] = {
     0x8E, 0x0F, 0x9F, 0xA0, 0x00, 0xBF, 0xC0, 0x00, 0xDF, 0xFF};
 
-// ---- back-to-back sample lists (v0.4.0, timing/DAC rework v0.8.0) ----
-// Real speaker waveform through the PSG-as-DAC (examples/samples):
-// 100 samples a list, lists longer than a frame, blank part empty,
-// picture diff runs fill the time between samples. The list period
-// is the sample clock.
-//
-// v0.8.0 static fix, measured on the v0.7.0 chain:
-//  * Sample timing is now exact. Fills used to land 0-31 T early
-//    (run granularity), jittering every sample (-30 dB at 1 kHz,
-//    -24 dB at 2 kHz), and the tail fill left the last sample held
-//    1215 T (2.04 sample periods) once a list. Now each interval
-//    is exactly 616 T (PSG 231 + one 9-byte run 385), the park
-//    bytes ride as PSG filler in four intervals (three 609 T with
-//    a period latch+data pair, run 3; one 619 T with the noise
-//    byte, run 5 -- pairs must stay consecutive, a data byte after
-//    volume writes would land on the latched volume register),
-//    and the tail is one 1-byte run: period 61899 T, 5783
-//    samples/s, boundary hold 933 T (the
-//    796 T of kernel/blank/end overhead cannot be absorbed at
-//    this rate; 933 is near that floor). Picture bytes a list go
-//    up, not down (870 vs ~800), and the longer period is CPU
-//    headroom; VZ cycles a list scale with the period, so pitch
-//    and game speed are unchanged.
-//  * The DAC triple and write order are chosen per sample from
-//    generated candidates minimising the partial-sum error
-//    of the three writes 52 T apart. Fixed triple/order measured
-//    -8.7 dB error/signal on random levels; this is -17.8 dB.
-//  * Idle silence (v0.6.0) is now a faded gate with hysteresis
-//    instead of a whole-list switch to 0xFFF, which clicked at
-//    list rate on quiet material and at every start/stop. Gain
-//    ramps over 128 samples toward silence (level 0) after 30
-//    quiet lists, and back up on the first active list. The
-//    parked period-1 carrier (111.9 kHz, aliasing to 15.86 kHz
-//    in 48 kHz captures) is inherent to the PSG-as-DAC while
-//    sound plays; the gate removes it in silence.
-#define FRAME_SAMPLES 100
-#define FRAME_LIST_T 61440 // commands; +459 kernel = 61899 period
-#define FRAME_PERIOD_T (FRAME_LIST_T + 354 + 105)
+// ---- kernel sample stream (v0.9.0, from YARG v0.24.0) ----
+// Command 4 in the active part: 176 slots of exactly 333 T, each
+// three PSG volume writes (one sample, pcm_table.h's 256 levels,
+// tone 2 first) and four picture bytes, then four tail slots with
+// the frame chores (joystick/keypad, fire/park, AY muted, next
+// list). Lists run into each other in step: 180 samples a list at
+// 3579545/333 = 10,749 a second, no boundary hold (v0.8.0: 100
+// samples at 5,783/s with a 933 T hold once a list). Picture is
+// 704 bytes a list (was 870); anything left goes next list.
+#define FRAME_SLOTS 176
+#define FRAME_SAMPLES (FRAME_SLOTS + 4)
+#define FRAME_PERIOD_T (FRAME_SAMPLES * 333)
 static uint32_t frame_refresh;
-static bool frame_dirty = true; // want may differ from shown
-
-typedef struct { uint8_t *list; size_t len; uint32_t cost; } frame_sout_t;
-static inline void frame_srun(frame_sout_t *o, uint32_t i, uint32_t n) {
-  const uint16_t address =
-      (uint16_t)(i < FRAME_TABLE ? FRAME_PATTERN + i
-                                 : FRAME_COLOUR + i - FRAME_TABLE);
-  o->list[o->len++] = 1;
-  o->list[o->len++] = (uint8_t)address;
-  o->list[o->len++] = (uint8_t)(address >> 8 | 0x40);
-  o->list[o->len++] = (uint8_t)n;
-  memcpy(o->list + o->len, frame_want + i, n);
-  memcpy(frame_shown + i, frame_want + i, n);
-  o->len += n;
-  o->cost += 106 + 31 * n;
-}
-// Exactly n picture bytes in one run (exact sample timing): dirty
-// bytes if any, else refresh bytes the console already has. A run
-// that would cross a table end backs up and resends a few bytes,
-// rather than splitting into two runs and breaking the timing.
-static inline void frame_fill_exact(frame_sout_t *o, uint32_t n) {
+static bool frame_dirty = true;
+static uint32_t frame_picture4(void) {
   uint32_t scanned = 0;
   while (frame_dirty && scanned < 2 * FRAME_TABLE &&
          frame_want[frame_cursor] == frame_shown[frame_cursor]) {
@@ -243,138 +198,62 @@ static inline void frame_fill_exact(frame_sout_t *o, uint32_t n) {
   if (scanned == 2 * FRAME_TABLE) frame_dirty = false;
   uint32_t i;
   if (frame_dirty) i = frame_cursor;
-  else { i = frame_refresh; frame_refresh = (frame_refresh + n) % (2 * FRAME_TABLE); }
+  else { i = frame_refresh; frame_refresh = (frame_refresh + 4) % (2 * FRAME_TABLE); }
   const uint32_t end = i < FRAME_TABLE ? FRAME_TABLE : 2 * FRAME_TABLE;
-  if (i + n > end) i = end - n;
-  frame_srun(o, i, n);
-  if (frame_dirty) frame_cursor = (i + n) % (2 * FRAME_TABLE);
+  if (i + 4 > end) i = end - 4;
+  if (frame_dirty) frame_cursor = (i + 4) % (2 * FRAME_TABLE);
+  return i;
 }
-// DAC state across lists: attenuations last written, gate gain.
-static uint8_t dac_att[3] = {15, 15, 15};
-static int dac_gain;        // 0..256, 0 = silence (level 0)
-static int dac_quiet_lists; // consecutive quiet lists
-static bool dac_open;       // gate target: playing
-// Ladder in 1/512 units (dac3.h's measured levels), for costs.
-static const int16_t dac_lq[3][16] = {
-    {512, 405, 324, 260, 206, 162, 126, 98, 71, 55, 43, 34, 27, 22, 16, 0},
-    {512, 400, 314, 248, 201, 159, 124, 96, 70, 54, 42, 33, 27, 21, 16, 0},
-    {512, 409, 319, 252, 202, 154, 120, 96, 73, 57, 43, 35, 27, 22, 17, 0}};
-static int dac_nearest(int ch, int want) { // attenuation nearest want
-  int best = 15, bd = 0x7fffffff;
-  for (int a = 0; a < 16; a++) {
-    int d = dac_lq[ch][a] - want; if (d < 0) d = -d;
-    if (d < bd) { bd = d; best = a; }
-  }
-  return best;
-}
-// One sample's three volume writes, triple + order chosen to keep
-// the two partial sums (held 52 T each) and the final level (held
-// the rest of the interval) nearest the wanted level. Candidates
-// are generated, not tabled (RAM): every tone-0 attenuation that
-// can reach the level, tone-1 near half the remainder +-2 steps,
-// tone-2 nearest the rest -- modelled -17.6 dB on random levels,
-// against -17.8 dB for a 16-candidate table and -18.0 dB optimal.
-static int dac_last_level = -1, dac_last_t, dac_last_o;
-static inline void frame_dac_sample(frame_sout_t *o, int level) {
+// Faded idle gate (v0.8.0): opens on any |level-128| > 4, closes
+// after 30 quiet lists, gain ramps 2/sample so silence has no
+// parked carrier and start/stop does not click.
+static int dac_gain, dac_quiet_lists;
+static bool dac_open;
+static uint8_t *frame_sample(uint8_t *p, int level) {
+  if (dac_open) { if (dac_gain < 256) dac_gain += 2; }
+  else if (dac_gain > 0) dac_gain -= 2;
+  level = PCM_REST + (level - PCM_REST) * dac_gain / 256;
   if (level < 0) level = 0;
-  if (level > 511) level = 511;
-  static const uint8_t order[6][3] = {{0,1,2},{0,2,1},{1,0,2},
-                                      {1,2,0},{2,0,1},{2,1,0}};
-  int best_t, best_o;
-  if (level == dac_last_level) { // steady level: stay on the triple
-    best_t = dac_last_t; best_o = dac_last_o;
-  } else {
-    const int want = level * 1229 / 511; // 2.40 in 1/512 units
-    const int prev = dac_lq[0][dac_att[0]] + dac_lq[1][dac_att[1]] +
-                     dac_lq[2][dac_att[2]];
-    int best_cost = 0x7fffffff;
-    best_t = 0xFFF; best_o = 0;
-    for (int a0 = 0; a0 < 16; a0++) {
-      if (dac_lq[0][a0] > want + 64 || dac_lq[0][a0] < want - 1088)
-        continue;
-      const int rem = want - dac_lq[0][a0];
-      const int a1best = dac_nearest(1, rem / 2);
-      for (int da = -2; da <= 2; da++) {
-        int a1 = a1best + da;
-        if (a1 < 0) a1 = 0;
-        if (a1 > 15) a1 = 15;
-        const int a2 = dac_nearest(2, rem - dac_lq[1][a1]);
-        const int a[3] = {a0, a1, a2};
-        int d[3], fin = 0;
-        for (int ch = 0; ch < 3; ch++) {
-          d[ch] = dac_lq[ch][a[ch]] - dac_lq[ch][dac_att[ch]];
-          fin += dac_lq[ch][a[ch]];
-        }
-        const int ferr = fin - want;
-        const int base = 492 * ferr * ferr;
-        if (base >= best_cost) continue;
-        for (int oi = 0; oi < 6; oi++) {
-          const int p1 = prev + d[order[oi][0]] - want;
-          const int p2 = p1 + d[order[oi][1]];
-          const int cost = 52 * (p1 * p1 + p2 * p2) + base;
-          if (cost < best_cost) {
-            best_cost = cost;
-            best_t = (a0 << 8) | (a1 << 4) | a2;
-            best_o = oi;
-          }
-        }
-      }
-    }
-    dac_last_level = level; dac_last_t = best_t; dac_last_o = best_o;
-  }
-  const uint8_t byte[3] = {(uint8_t)(0x90 | (best_t >> 8)),
-                           (uint8_t)(0xB0 | ((best_t >> 4) & 15)),
-                           (uint8_t)(0xD0 | (best_t & 15))};
-  o->list[o->len++] = 2;
-  o->list[o->len++] = 3;
-  for (int i = 0; i < 3; i++) o->list[o->len++] = byte[order[best_o][i]];
-  o->cost += FRAME_PSG_T(3);
-  dac_att[0] = (uint8_t)(best_t >> 8);
-  dac_att[1] = (uint8_t)((best_t >> 4) & 15);
-  dac_att[2] = (uint8_t)(best_t & 15);
+  if (level > 255) level = 255;
+  const uint16_t a = pcm_table[level];
+  *p++ = (uint8_t)(0xD0 | (a & 15));
+  *p++ = (uint8_t)(0xB0 | ((a >> 4) & 15));
+  *p++ = (uint8_t)(0x90 | (a >> 8));
+  return p;
 }
-// levels[100]: DAC level 0..511 (256 = silence). Gate: a list with
-// any |level-256| > 8 opens, 30 lists all within 3 close; between
-// keeps the state, so quiet music is not chopped at list rate.
-static __attribute__((noinline, noclone)) size_t frame_build_sample_list(uint8_t *list,
-                                             const uint16_t levels[FRAME_SAMPLES]) {
+// levels[180]: 0..255, 128 = silence.
+static __attribute__((noinline, noclone)) size_t
+frame_build_sample_list(uint8_t *list, const uint8_t levels[FRAME_SAMPLES]) {
   int peak = 0;
   for (int k = 0; k < FRAME_SAMPLES; k++) {
-    int d = (int)levels[k] - 256; if (d < 0) d = -d;
+    int d = (int)levels[k] - PCM_REST; if (d < 0) d = -d;
     if (d > peak) peak = d;
   }
-  if (peak > 8) { dac_open = true; dac_quiet_lists = 0; }
-  else if (peak <= 3) {
+  if (peak > 4) { dac_open = true; dac_quiet_lists = 0; }
+  else if (peak <= 1) {
     if (++dac_quiet_lists >= 30) dac_open = false;
   } else dac_quiet_lists = 0;
-  static const uint8_t park[7] = {0x81, 0x00, 0xA1, 0x00, 0xC1, 0x00, 0xFF};
-  frame_sout_t o = {list, 0, 0};
-  o.list[o.len++] = 0;               // blank part empty (back to back)
-  o.cost += FRAME_END_T;
-  for (int k = 0; k < FRAME_SAMPLES; k++) {
-    if (dac_open) { if (dac_gain < 256) dac_gain += 2; }
-    else if (dac_gain > 0) dac_gain -= 2;
-    frame_dac_sample(&o, (int)levels[k] * dac_gain / 256);
-    if (k < 3) {                     // park pair as exact filler
-      frame_fill_exact(&o, 3);
-      o.list[o.len++] = 2;
-      o.list[o.len++] = 2;
-      o.list[o.len++] = park[2 * k];
-      o.list[o.len++] = park[2 * k + 1];
-      o.cost += FRAME_PSG_T(2);
-    } else if (k == 3) {            // noise-off byte
-      frame_fill_exact(&o, 5);
-      o.list[o.len++] = 2;
-      o.list[o.len++] = 1;
-      o.list[o.len++] = park[6];
-      o.cost += FRAME_PSG_T(1);
-    } else if (k < FRAME_SAMPLES - 1) {
-      frame_fill_exact(&o, 9);
-    } else {
-      frame_fill_exact(&o, 1);       // tail: boundary hold 933 T
-    }
+  uint8_t *p = list;
+  *p++ = 0; *p++ = 4; *p++ = FRAME_SLOTS;
+  for (int k = 0; k < FRAME_SLOTS; k++) {
+    p = frame_sample(p, levels[k]);
+    const uint32_t i = frame_picture4();
+    const uint16_t address = (uint16_t)(i < FRAME_TABLE
+        ? FRAME_PATTERN + i : FRAME_COLOUR + i - FRAME_TABLE);
+    *p++ = (uint8_t)address;
+    *p++ = (uint8_t)((address >> 8) | 0x40);
+    memcpy(p, frame_want + i, 4);
+    memcpy(frame_shown + i, frame_want + i, 4);
+    p += 4;
   }
-  o.list[o.len++] = 0;
-  o.cost += 52;
-  return o.len;
+  p = frame_sample(p, levels[176]);
+  p = frame_sample(p, levels[177]);
+  static const uint8_t park[4][2] = {{0x81,0},{0xA1,0},{0xC1,0},{0xFF,0xFF}};
+  static unsigned park_turn;
+  memcpy(p, park[park_turn++ & 3], 2); p += 2;
+  p = frame_sample(p, levels[178]);
+  static const uint8_t ay_mute[6] = {7,0x3F,8,0,9,0};
+  memcpy(p, ay_mute, 6); p += 6;
+  p = frame_sample(p, levels[179]);
+  return (size_t)(p - list);
 }

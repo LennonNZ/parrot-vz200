@@ -89,6 +89,7 @@ typedef struct {
     uint16_t lfsr;
     double ticks_per_sample, frac;
     float level[16], last_x, last_y;
+    float lp_cf[2][5], lp_st[2][4], lp_y;  // anti-alias low-pass, psg.c
 } psg_t;
 void sim_psg_init(psg_t *p, int rate);
 void sim_psg_write(psg_t *p, uint8_t b);
