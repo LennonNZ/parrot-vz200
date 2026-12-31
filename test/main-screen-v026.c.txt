@@ -1,0 +1,484 @@
+// VZ200/VZ300 (Laser 210/310) + BennVenn SD emulation for Parrot Cart.
+// See README.md for install, controls and honest limits.
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include "pico/stdlib.h"
+#include "cvkernel.h"
+#include "cvscreen.h"
+#include "cvsd.h"
+#include "cvusb.h"
+#include "handoff.h"
+#include "rom_image.h"
+#include "wired.h"
+#include "vz.h"
+#include "vfat.h"
+#include "zip.h"
+#include "cvpsram.h"
+
+static cvs_t screen;
+static uint8_t list[CVS_LIST_MAX];
+static wired_t pad;
+static fs_t fs;
+static vz_t vz;
+static vfat_t fat;
+static char status[64] = "PUT .VZ FILES IN /VZ200";
+static bool booted, tried, mounted;
+static bool canvas_frozen; // see draw(): snapshot flushing, don't redraw
+static uint8_t secbuf[512]; // static: core0 stack is only 2K
+
+typedef struct {
+  fs_file_t f; char path[96]; char name[40]; char label[48]; uint32_t size;
+  int zip_id, zip_entry; // zip_id -1 = loose file; else entry inside zips[]
+  int group; // loose folder id, or 100+zip_id: keeps .VZ with its own .DAT
+} entry_t;
+static int next_group = 1;
+static int group_for_path(const char *path) {
+  // one group per folder: /VZ200, /VZ200/HALCYON, launched file's folder...
+  static char folders[16][96]; static int nfolders;
+  char dir[96]; snprintf(dir, sizeof dir, "%s", path);
+  char *slash = strrchr(dir, '/'); if (slash && slash != dir) *slash = 0;
+  for (int i = 0; i < nfolders; i++)
+    if (!strcasecmp(folders[i], dir)) return i + 1;
+  if (nfolders < 16) { snprintf(folders[nfolders], 96, "%s", dir); return ++nfolders; }
+  return next_group++;
+}
+static entry_t entries[VFAT_MAX_FILES];
+static int nentries, open_idx = -1, open_zip = -1;
+#define MAX_ZIPS 4
+typedef struct { fs_file_t f; char path[64]; zip_t z; } zipfile_t;
+static zipfile_t zips[MAX_ZIPS];
+static int nzips;
+static uint8_t *zip_window; // PSRAM, shared: one inflate stream at a time
+static int active_zip = -1;
+static void zip_activate(int id) {
+  if (active_zip != id) { zips[id].z.cur = -1; active_zip = id; }
+}
+static entry_t *browser[VFAT_MAX_FILES];
+static int nbrowser, sel;
+
+static bool zip_src_read(void *ctx, uint32_t off, uint8_t *buf, uint32_t len) {
+  zipfile_t *zf = ctx;
+  int id = (int)(zf - zips);
+  if (open_zip != id) {
+    if (fs_open(&fs, &zf->f) != FS_OK) return false;
+    open_zip = id; open_idx = -1;
+  }
+  while (len) {
+    uint32_t lba = fs_lba(&fs, off / 512);
+    if (!lba || !cvsd_read(lba, secbuf)) return false;
+    uint32_t n = 512 - (off % 512); if (n > len) n = len;
+    memcpy(buf, secbuf + (off % 512), n);
+    buf += n; off += n; len -= n;
+  }
+  return true;
+}
+static int vfat_to_entry[VFAT_MAX_FILES];
+static int cache_idx = -1; static uint32_t cache_off; static uint8_t cache_buf[512];
+static bool vfat_read(void *ctx, int vfat_idx, uint32_t off, uint8_t *buf) {
+  (void)ctx;
+  if (vfat_idx < 0 || vfat_idx >= fat.nfiles) return false;
+  int idx = vfat_to_entry[vfat_idx];
+  if (idx < 0 || idx >= nentries) return false;
+  // Sector cache: BennVenn/DOS often re-reads a sector; serving it from
+  // SRAM avoids another SD read or (worse) a zip inflate restart while
+  // screen lists are going out.
+  if (cache_idx == idx && cache_off == off) { memcpy(buf, cache_buf, 512); return true; }
+  bool ok;
+  if (entries[idx].zip_id >= 0) {
+    zip_activate(entries[idx].zip_id);
+    ok = zip_read512(&zips[entries[idx].zip_id].z,
+                     entries[idx].zip_entry, off, buf);
+  } else {
+    if (open_idx != idx) {
+      if (fs_open(&fs, &entries[idx].f) != FS_OK) return false;
+      open_idx = idx; open_zip = -1;
+    }
+    uint32_t lba = fs_lba(&fs, off / 512);
+    if (!lba) { memset(buf, 0, 512); ok = true; }
+    else ok = cvsd_read(lba, buf);
+  }
+  if (ok) { cache_idx = idx; cache_off = off; memcpy(cache_buf, buf, 512); }
+  return ok;
+}
+// Rebuild virtual FAT with the booted program's own group first, so if
+// the same game is on the card both unzipped and as a .zip (duplicate
+// HALCYON.DAT names), DOS find returns the copy matching the .VZ booted.
+static void rebuild_fat(int prefer_group) {
+  vfat_init(&fat, vfat_read, NULL);
+  int n = 0;
+  for (int pass = 0; pass < 2; pass++)
+    for (int i = 0; i < nentries; i++) {
+      if ((entries[i].group == prefer_group) != (pass == 0)) continue;
+      vfat_to_entry[n++] = i;
+      vfat_add(&fat, entries[i].name, entries[i].size);
+    }
+  vfat_finish(&fat);
+  vz.sector_count = fat.total_sectors;
+  cache_idx = -1;
+}
+static uint32_t find_cb(void *ctx, const char *name, uint32_t *size) {
+  return vfat_find_lba(ctx, name, size);
+}
+static bool has_ext(const char *name, const char *ext) {
+  size_t n = strlen(name), e = strlen(ext);
+  if (n < e) return false;
+  for (size_t i = 0; i < e; i++)
+    if (toupper((unsigned char)name[n - e + i]) != ext[i]) return false;
+  return true;
+}
+static void add_entry(const fs_file_t *f, const char *path) {
+  if (nentries >= VFAT_MAX_FILES || f->is_dir) return;
+  entry_t *en = &entries[nentries];
+  en->f = *f; en->zip_id = -1; en->zip_entry = -1;
+  en->size = (uint32_t)f->size; en->group = group_for_path(path);
+  snprintf(en->path, sizeof en->path, "%s", path);
+  snprintf(en->name, sizeof en->name, "%s", f->name);
+  snprintf(en->label, sizeof en->label, "%s", en->name);
+  if (has_ext(en->name, ".VZ")) browser[nbrowser++] = en;
+  nentries++;
+}
+// A .zip pack as given (HALCYON-sd.zip): inner .VZ/.DAT stream from
+// the zip on the card, no unzip, DAT never extracted whole.
+static void add_zip(const fs_file_t *f, const char *path) {
+  if (nzips >= MAX_ZIPS || f->is_dir || !zip_window) return;
+  zipfile_t *zf = &zips[nzips];
+  zf->f = *f;
+  snprintf(zf->path, sizeof zf->path, "%s", path);
+  if (zip_open(&zf->z, zip_src_read, zf, (uint32_t)f->size, zip_window) < 0)
+    return;
+  int id = nzips++;
+  for (int i = 0; i < zf->z.nentries && nentries < VFAT_MAX_FILES; i++) {
+    const char *base = strrchr(zf->z.entries[i].name, '/');
+    base = base ? base + 1 : zf->z.entries[i].name;
+    if (!has_ext(base, ".VZ") && !has_ext(base, ".DAT") &&
+        !has_ext(base, ".ROM") && !has_ext(base, ".BIN")) continue;
+    entry_t *en = &entries[nentries];
+    en->f = *f; en->zip_id = id; en->zip_entry = i;
+    en->size = zf->z.entries[i].uncomp_size; en->group = 100 + id;
+    snprintf(en->path, sizeof en->path, "%s", path);
+    snprintf(en->name, sizeof en->name, "%s", base);
+    snprintf(en->label, sizeof en->label, "%.30s [ZIP]", en->name);
+    if (has_ext(en->name, ".VZ")) browser[nbrowser++] = en;
+    nentries++;
+  }
+}
+typedef struct { fs_file_t f; char path[96]; } pending_zip_t;
+static pending_zip_t pending_zips[MAX_ZIPS];
+static int npending_zips;
+static void scan_dir(const char *path, int depth) {
+  static fs_dir_t dirs[3]; // one per depth: recursion must not clobber parent
+  fs_dir_t *dir = &dirs[depth];
+  if (fs_dir_open_path(&fs, dir, path) != FS_OK) return;
+  fs_file_t e;
+  while (fs_dir_next(&fs, dir, &e) == 1) {
+    static char full[96];
+    snprintf(full, sizeof full, "%s/%s", path, e.name);
+    if (e.is_dir) { if (depth < 2) scan_dir(full, depth + 1); }
+    else if (has_ext(e.name, ".ZIP")) {
+      if (npending_zips < MAX_ZIPS) {
+        pending_zips[npending_zips].f = e;
+        snprintf(pending_zips[npending_zips].path, 96, "%s", full);
+        npending_zips++;
+      }
+    } else if (has_ext(e.name, ".VZ") || has_ext(e.name, ".DAT") ||
+             has_ext(e.name, ".ROM") || has_ext(e.name, ".BIN"))
+      add_entry(&e, full);
+    if (nentries >= VFAT_MAX_FILES) return;
+  }
+}
+static void open_pending_zips(void) {
+  for (int i = 0; i < npending_zips; i++)
+    add_zip(&pending_zips[i].f, pending_zips[i].path);
+  npending_zips = 0;
+}
+static bool read_whole(entry_t *en, uint8_t *buf, uint32_t max, uint32_t *len) {
+  if (en->size > max) return false;
+  if (en->zip_id >= 0) {
+    zip_activate(en->zip_id);
+    if (!zip_read(&zips[en->zip_id].z, en->zip_entry, 0, buf, en->size))
+      return false;
+    *len = en->size; return true;
+  }
+  if (fs_open(&fs, &en->f) != FS_OK) return false;
+  open_idx = (int)(en - entries); open_zip = -1;
+  uint32_t done = 0;
+  while (done < en->size) {
+    uint32_t lba = fs_lba(&fs, done / 512);
+    if (!lba || !cvsd_read(lba, secbuf)) return false;
+    uint32_t n = en->size - done; if (n > 512) n = 512;
+    memcpy(buf + done, secbuf, n); done += n;
+  }
+  *len = done; return true;
+}
+static void try_rom(void) {
+  // fs_find is case-insensitive, so vz300.rom works too; listed
+  // explicitly because that is the name Craig's ROM has.
+  const char *paths[] = {"/BIOS/VZ200.ROM", "/BIOS/VZ300.ROM",
+                         "/BIOS/vz300.rom", "/BIOS/vz200.rom",
+                         "/VZ200/VZ200.ROM", "/VZ200/VZ300.ROM", "/VZ200/VZ.ROM"};
+  for (int i = 0; i < 7; i++) {
+    fs_file_t f;
+    if (fs_find(&fs, paths[i], &f) != FS_OK || f.size != 16384) continue;
+    entry_t en; en.f = f; en.zip_id = -1; en.size = (uint32_t)f.size;
+    snprintf(en.path, sizeof en.path, "%s", paths[i]);
+    uint32_t len;
+    if (read_whole(&en, vz.rom, 16384, &len)) { vz.rom_loaded = true; return; }
+  }
+}
+static uint8_t prog_small[16384];
+static uint8_t *prog_buf = prog_small; // PSRAM (window+32K) when available
+static uint32_t prog_cap = sizeof prog_small;
+static void boot_entry(entry_t *en) {
+  uint32_t len;
+  if (!read_whole(en, prog_buf, prog_cap, &len)) {
+    snprintf(status, sizeof status, "FILE WON'T OPEN / TOO BIG");
+    return;
+  }
+  rebuild_fat(en->group);
+  vz_reset(&vz);
+  const char *err = vz_load_vz(&vz, prog_buf, len);
+  if (err) { snprintf(status, sizeof status, "LOAD: %s", err); booted = false; return; }
+  booted = true;
+  canvas_frozen = false;
+  snprintf(status, sizeof status, "RUNNING %.24s", vz.boot_name);
+  static char note[33];
+  snprintf(note, sizeof note, "VZ200: %.25s", en->name);
+  cvk_note(note);
+}
+static const uint8_t vz_to_coleco[11] = {
+  C_BLACK, C_MGREEN, C_LYELLOW, C_DBLUE, C_LRED, C_WHITE,
+  C_CYAN, C_MAGENTA, C_DYELLOW, C_DGREEN, C_DYELLOW
+};
+// A full VZ frame diff can exceed one 4K screen list (VZANITY show
+// frames measure 4-5.5K). If the canvas is redrawn before the previous
+// snapshot has flushed, vdp_list restarts at tile 0 each list: early
+// tiles churn, late tiles starve, pattern/colour pairs tear = random
+// stuff on a real cart. Freeze the canvas until dirty tiles flush;
+// intermediate VZ frames are skipped, picture stays coherent.
+static bool any_dirty(void) {
+  for (int i = 0; i < 24; i++)
+    for (int j = 0; j < 32; j++)
+      if (screen.canvas.dirty[i][j]) return true;
+  return false;
+}
+static void draw(canvas_t *c, bool all, void *ctx) {
+  (void)ctx;
+  if (all) canvas_frozen = false;
+  if (booted && canvas_frozen) return; // keep flushing same snapshot
+  if (booted) {
+    static uint8_t row[256];
+    for (int y = 0; y < 176; y++) {
+      vz_render_row(&vz, y * 192 / 176, row);
+      for (int tx = 0; tx < 32; tx++) {
+        uint8_t q[8]; int count[16] = {0};
+        for (int b = 0; b < 8; b++) {
+          q[b] = vz_to_coleco[row[tx * 8 + b] % 11];
+          count[q[b]]++;
+        }
+        int c1 = 1, c2 = -1;
+        for (int i = 1; i < 16; i++) if (count[i] > count[c1]) c1 = i;
+        for (int i = 1; i < 16; i++)
+          if (i != c1 && (c2 < 0 || count[i] > count[c2])) c2 = i;
+        // dirty only tiles that actually changed: re-dirtying all 704
+        // made vdp_list re-encode the whole screen every update
+        for (int b = 0; b < 8; b++) {
+          uint8_t px = (q[b] == c1 || q[b] == c2) ? q[b] : c1;
+          if (c->px[y][tx * 8 + b] != px) {
+            c->px[y][tx * 8 + b] = px;
+            c->dirty[y / 8][tx] = 1;
+          }
+        }
+      }
+    }
+  } else {
+    canvas_fill(c, 0, 0, 256, 192, C_BLACK);
+    cvs_line(c, 8, 8, 240, "VZ200 / VZ300 + BENNVENN SD", C_LYELLOW, C_BLACK, 1);
+    if (!nbrowser) {
+      cvs_line(c, 8, 32, 240, "NO .VZ IN /VZ200 ON CARD", C_WHITE, C_BLACK, 1);
+      cvs_line(c, 8, 52, 240, "PUT .VZ OR .ZIP IN /VZ200", C_WHITE, C_BLACK, 1);
+      cvs_line(c, 8, 72, 240, "BASIC ROM: /BIOS/VZ300.ROM", C_WHITE, C_BLACK, 1);
+      cvs_line(c, 8, 92, 240, "USB KEYBOARD: FULL VZ KEYS", C_GRAY, C_BLACK, 1);
+      cvs_line(c, 8, 112, 240, "STICK W/A/S/D FIRE SPACE", C_GRAY, C_BLACK, 1);
+    }
+    for (int i = 0; i < nbrowser && i < 14; i++) {
+      char line[40];
+      snprintf(line, sizeof line, "%s %.28s", i == sel ? ">" : " ",
+               browser[i]->label);
+      cvs_line(c, 8, 32 + i * 10, 240, line,
+               i == sel ? C_LYELLOW : C_WHITE, C_BLACK, 1);
+    }
+    cvs_line(c, 8, 160, 240, "STICK + FIRE TO RUN", C_GRAY, C_BLACK, 1);
+  }
+  cvs_line(c, 8, 180, 240, status, C_GRAY, C_BLACK, 1); // 8px TV margin
+}
+static void set_char(char ch, bool down) {
+  int r, col, shift;
+  if (vz_key_for_char_shift(ch, &r, &col, &shift)) {
+    if (shift) vz_set_key(&vz, 2, 2, down); // SHIFT row2 col2
+    vz_set_key(&vz, r, col, down);
+  }
+}
+static void apply_pad(void) {
+  set_char('W', !!(pad.held & WIRED_UP));
+  set_char('S', !!(pad.held & WIRED_DOWN));
+  set_char('A', !!(pad.held & WIRED_LEFT));
+  set_char('D', !!(pad.held & WIRED_RIGHT));
+  set_char(' ', !!(pad.held & WIRED_FIRE_L));
+  set_char('\r', !!(pad.held & WIRED_FIRE_R));
+  for (int d = 0; d <= 9; d++) set_char('0' + d, pad.key == d);
+  int r, c;
+  if (vz_key_for_char(1, &r, &c)) vz_set_key(&vz, r, c, pad.key == WIRED_STAR);
+  if (vz_key_for_char(2, &r, &c)) vz_set_key(&vz, r, c, pad.key == WIRED_HASH);
+}
+static void apply_usb(void) {
+  cvkey_t k;
+  while (cvusb_key(&k)) {
+    if (k.ascii) set_char(toupper((unsigned char)k.ascii), k.down);
+    if (k.usage == 0x52) set_char('W', k.down);
+    if (k.usage == 0x51) set_char('S', k.down);
+    if (k.usage == 0x50) set_char('A', k.down);
+    if (k.usage == 0x4F) set_char('D', k.down);
+    int r, c;
+    if (vz_key_for_char(1, &r, &c))
+      vz_set_key(&vz, r, c, !!(k.mods & CVKEY_SHIFT));
+    if (vz_key_for_char(2, &r, &c))
+      vz_set_key(&vz, r, c, !!(k.mods & CVKEY_CTRL));
+  }
+}
+static void sound_frame(uint32_t edges_before) {
+  static uint8_t snd[10];
+  memcpy(snd, cvk_silence, sizeof snd);
+  uint32_t edges = vz.speaker_edges - edges_before;
+  if (edges >= 4) {
+    unsigned hz = edges * 25; // edges per 20ms frame -> Hz approx
+    if (hz < 60) hz = 60; if (hz > 6000) hz = 6000;
+    unsigned n = 3579545u / (32 * hz); if (!n) n = 1; if (n > 1023) n = 1023;
+    snd[0] = 0x80 | (n & 15); snd[1] = (n >> 4) & 63; snd[2] = 0x90 | 4;
+  }
+  cvk_sound(snd);
+}
+int main(void) {
+  static const cvk_config_t cfg = {rom_image, addr_line, data_bit,
+                                   handoff_bin, HANDOFF_BIN_LEN};
+  cvk_start(&cfg);
+  cvs_init(&screen);
+  wired_init(&pad);
+  // PSRAM + USB host start after the first screen is acked (below):
+  // examples init PSRAM in-loop and SD after first screen; starting
+  // both before HELLO was a real-cart-only difference from the SDK.
+  cvk_note("VZ200/VZ300 + BennVenn SD");
+  const cvl_t *block = cvk_launch();
+  const bool have_file = block && block->path[0];
+  vz_init(&vz);
+  vfat_init(&fat, vfat_read, NULL);
+  vz.sector = vfat_sector; vz.sector_ctx = &fat;
+  vz.find_file = find_cb; vz.find_ctx = &fat;
+  const uint32_t t0 = time_us_32();
+  uint32_t t_screen = 0, t_frame = 0;
+  for (;;) {
+    const uint32_t t = time_us_32();
+    cvk_task(t);
+    if (tried) cvusb_task();
+    int kind; uint8_t bits;
+    while (cvk_report(t, &kind, &bits)) {
+      if (kind == REPORT_KIND_HELLO || kind == REPORT_KIND_ACK)
+        cvs_report(&screen, kind == REPORT_KIND_HELLO, bits & 31, t);
+      else wired_report(&pad, kind, bits);
+    }
+    if (!tried && screen.lists && !screen.out && t - t0 > 100000) {
+      tried = true;
+      if (cvpsram_init()) { zip_window = CVPSRAM_CACHED;
+        prog_buf = zip_window + 32768; prog_cap = 40960; }
+      cvusb_start();
+      if (cvsd_init() && fs_mount(&fs, cvsd_read) == FS_OK) {
+        mounted = true;
+        scan_dir("/VZ200", 0);
+        // Launched from outside /VZ200 (single .VZ or unzipped folder
+        // anywhere on card): scan its folder too so sibling .DAT loads.
+        if (have_file && strncasecmp(block->path, "/VZ200/", 7)) {
+          char dir[96]; snprintf(dir, sizeof dir, "%.95s", block->path);
+          char *slash = strrchr(dir, '/');
+          if (slash && slash != dir) { *slash = 0; scan_dir(dir, 0); }
+          else if (slash) scan_dir("/", 1);
+        }
+        open_pending_zips();
+        rebuild_fat(-1);
+        try_rom();
+        if (have_file) {
+          const char *base = strrchr(block->path, '/');
+          base = base ? base + 1 : block->path;
+          entry_t *found = NULL;
+          for (int i = 0; i < nbrowser && !found; i++)
+            if (!strcasecmp(browser[i]->path, block->path) &&
+                (has_ext(base, ".ZIP") || !strcasecmp(browser[i]->name, base)))
+              found = browser[i];
+          for (int i = 0; i < nbrowser && !found; i++)
+            if (!strcasecmp(browser[i]->name, base)) found = browser[i];
+          if (found) boot_entry(found);
+          else {
+            fs_file_t f;
+            // Open the launched file through the launch block, not by
+            // path: non-ASCII names have '?' in block->path
+            // (docs/plugin-rules.md, examples/open-file).
+            if (cvsd_open_launched(&fs, block, false, &f) == FS_OK) {
+              int before = nbrowser;
+              if (has_ext(base, ".ZIP")) add_zip(&f, block->path);
+              else add_entry(&f, block->path);
+              rebuild_fat(-1);
+              if (nbrowser > before) boot_entry(browser[before]);
+              else if (nentries) boot_entry(&entries[nentries - 1]);
+            }
+          }
+        }
+        if (!have_file && vz.rom_loaded) {
+          // BIOS present, no file selected: just run BASIC.
+          rebuild_fat(-1); vz_boot_basic(&vz); booted = true;
+          canvas_frozen = false;
+          snprintf(status, sizeof status, "VZ BASIC - USB KEYBOARD / STICK");
+          cvk_note("VZ200: BASIC");
+        } else if (!booted)
+          snprintf(status, sizeof status, "%d FILES, %d PROGRAMS IN /VZ200",
+                   nentries, nbrowser);
+      } else {
+        snprintf(status, sizeof status, "NO SD CARD / MOUNT FAILED");
+      }
+    }
+    if (!booted && mounted && nbrowser) {
+      int key = wired_key(&pad);
+      if (pad.pressed & WIRED_DOWN) sel = (sel + 1) % nbrowser;
+      if (pad.pressed & WIRED_UP) sel = (sel + nbrowser - 1) % nbrowser;
+      pad.pressed = 0;
+      if ((pad.held & WIRED_FIRE_L) || key >= 0) boot_entry(browser[sel]);
+    }
+    // Pace emulator work in quarter-frame slices with cvk_task and
+    // screen updates between: core1 serves the console bus from SRAM
+    // and a solid core0 hammer (Z80 + canvas encode) can starve it,
+    // garbling list bytes on a real cart (random character blocks).
+    static int slice;
+    static uint32_t edges0, t_slice;
+    bool busy = false;
+    if (booted && t - t_frame >= 20000 && t - t_slice >= 4000) {
+      t_slice = t;
+      if (slice == 0) {
+        edges0 = vz.speaker_edges;
+        apply_pad();
+        apply_usb();
+        vz_frame_irq(&vz);
+      }
+      vz_run_cycles(&vz, 3580000 / 50 / 4);
+      busy = true;
+      if (++slice >= 4) { slice = 0; t_frame = t; sound_frame(edges0); }
+    }
+    if (t - t_screen >= 20000) {
+      t_screen = t;
+      // 1K list cap (was 4K): shorter bursts for the Z80 kernel to
+      // read while core0 works; ACK gates the real rate anyway.
+      const size_t n = cvs_update(&screen, draw, NULL, list, 1024, t);
+      if (n) cvk_list(list, n, screen.out_full, screen.seq);
+      if (booted) canvas_frozen = any_dirty();
+      busy = true;
+    }
+    if (!busy) sleep_us(1000); // idle: leave SRAM/bus to core1
+  }
+}
