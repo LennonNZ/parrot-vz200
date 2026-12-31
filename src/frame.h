@@ -175,16 +175,17 @@ static const uint8_t frame_psg_silence[10] = {
     0x8E, 0x0F, 0x9F, 0xA0, 0x00, 0xBF, 0xC0, 0x00, 0xDF, 0xFF};
 
 // ---- kernel sample stream (v0.9.0, from YARG v0.24.0) ----
-// Command 4 in the active part: 176 slots of exactly 333 T, each
+// Command 4 in the active part: 173 slots of exactly 333 T, each
 // three PSG volume writes (one sample, pcm_table.h's 256 levels,
-// tone 2 first) and four picture bytes, then four tail slots with
-// the frame chores (joystick/keypad, fire/park, AY muted, next
-// list). Lists run into each other in step: 180 samples a list at
-// 3579545/333 = 10,749 a second, no boundary hold (v0.8.0: 100
-// samples at 5,783/s with a 933 T hold once a list). Picture is
-// 704 bytes a list (was 870); anything left goes next list.
-#define FRAME_SLOTS 176
-#define FRAME_SAMPLES (FRAME_SLOTS + 4)
+// tone 2 first) and four picture bytes, then seven tail slots with
+// the frame chores (joystick/keypad, fire/park, AY muted, ADAM
+// keyboard poll, ADAM key hi, ADAM key lo + status/seq, next list;
+// v0.9.3, was 176 + 4). Lists run into each other in step: 180
+// samples a list at 3579545/333 = 10,749 a second, no boundary hold
+// (v0.8.0: 100 samples at 5,783/s with a 933 T hold once a list).
+// Picture is 692 bytes a list; anything left goes next list.
+#define FRAME_SLOTS 173
+#define FRAME_SAMPLES (FRAME_SLOTS + 7)
 #define FRAME_PERIOD_T (FRAME_SAMPLES * 333)
 static uint32_t frame_refresh;
 static bool frame_dirty = true;
@@ -247,14 +248,17 @@ frame_build_sample_list(uint8_t *list, const uint8_t levels[FRAME_SAMPLES]) {
     memcpy(frame_shown + i, frame_want + i, 4);
     p += 4;
   }
-  p = frame_sample(p, levels[176]);
-  p = frame_sample(p, levels[177]);
+  p = frame_sample(p, levels[173]);   // tail 1: joystick/keypad
+  p = frame_sample(p, levels[174]);   // tail 2: fire/park
   static const uint8_t park[4][2] = {{0x81,0},{0xA1,0},{0xC1,0},{0xFF,0xFF}};
   static unsigned park_turn;
   memcpy(p, park[park_turn++ & 3], 2); p += 2;
-  p = frame_sample(p, levels[178]);
+  p = frame_sample(p, levels[175]);   // tail 3: AY muted
   static const uint8_t ay_mute[6] = {7,0x3F,8,0,9,0};
   memcpy(p, ay_mute, 6); p += 6;
-  p = frame_sample(p, levels[179]);
+  p = frame_sample(p, levels[176]);   // tail 4: ADAM keyboard poll
+  p = frame_sample(p, levels[177]);   // tail 5: ADAM key hi report
+  p = frame_sample(p, levels[178]);   // tail 6: ADAM key lo/status
+  p = frame_sample(p, levels[179]);   // tail 7: next list
   return (size_t)(p - list);
 }

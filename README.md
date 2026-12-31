@@ -10,6 +10,12 @@ made or approved by them.
 
 ## Controls
 
+- ADAM keyboard (real ADAM only, v0.9.3): full VZ keyboard in BASIC
+  and games; arrows = Q/A/O/P, SmartKeys I-VI = 1-6, Backspace/Delete
+  = CTRL+H, CTRL+letter = CTRL+letter. Menu: arrows + Return.
+  Lowercase types uppercase, as with USB. The kernel initialises
+  AdamNet itself at start-up (EOS never runs in ColecoVision mode);
+  on a stock ColecoVision nothing changes.
 - USB keyboard (powered hub): full VZ keyboard, arrows = W/S/D + Q/A/O/P + M/comma
 - Coleco stick: Q/A/O/P + W/S/D + M/comma together (all VZ schemes;
   PLUMMET is Q/A/M/comma, VZTYPE
@@ -463,3 +469,29 @@ screenshots/plummet-v092/. OCTO/VZTYPE 20 s and HALCYON host
 regression clean. Host/simulator tested only; real-cart verdict
 is Craig's. Note PLUMMET saves progress to the SD card on real
 hardware; virtual-card writes are still dropped here.
+
+## v0.9.3 (ADAM keyboard)
+
+The real ADAM keyboard now types into VZ BASIC (and games generally).
+There is no Parrot SDK ADAM-keyboard support and EOS is not resident
+in ColecoVision mode, so the kernel does EOS HARD INIT itself at
+start-up: MIOC readback probe (stock console/SGM fails it before
+anything is written), RAM stub at $7100 maps upper internal RAM over
+the cartridge (OUT ($7F),3), PCB at $FEC0, AdamNet hard reset, clock
+sync, one keyboard DCB at $FEC4, status request, 1-byte character
+read left armed (key DMA'd into lower RAM). Each sample-stream list
+polls/re-arms in a new tail slot and reports key hi/lo + status/seq
+in controller 2's report slots (plugin built CONTROLLER2; no second
+pad is read). Picture slots 176 -> 173 to keep 180 samples/list.
+Plugin queues character events and holds each on the VZ matrix 6
+lists, releases 6 (BASIC debounce). No-PSRAM program fallback buffer
+8192 -> 4096 for RAM room (PSRAM path still 64K).
+
+Tested v0.9.3, simulator --headless --strict with scripted ADAM key
+bytes (adamkey=): BASIC PRINT 2+3 -> 5, 10 PRINT "ADAM OK", RUN ->
+ADAM OK, status line "VZ BASIC - ADAM/USB KEYBOARD"; OCTO regression
+clean; lists back to back 59940 T. Video + screenshot in
+screenshots/adam-v093/. Simulator cannot prove AdamNet timing:
+real ADAM keyboard test is Craig's. Unproven points: fabricated
+single DCB vs EOS full scan, no-key completion code, keyboard
+queue/repeat behaviour.

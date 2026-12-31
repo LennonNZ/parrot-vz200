@@ -83,6 +83,11 @@ FRAMES          EQU     0x7000          ; NMIs so far
 SEEN            EQU     0x7001          ; FRAMES when the last frame started
 SEQ             EQU     0x7002          ; frames started
 F18A_FLAG       EQU     0x7004          ; 4 if F18A found (fire bit 2)
+ADAM_ON         EQU     0x7005          ; 3 if an ADAM keyboard is being polled, else 0
+ADAM_GOT        EQU     0x7006          ; $80 when a key was harvested, cleared by tail 5
+ADAM_KEYBUF     EQU     0x7007          ; master 6801 DMA target (lower RAM)
+ADAM_REP_SS     EQU     0x7008          ; report byte: $A0|(status<<2)|(seq&3)
+ADAM_STUB       EQU     0x7100          ; RAM stub (stack is $7400)
 LIST            EQU     0x9000          ; (cvframes.h: CVF_LIST_AT)
 
                 ORG     0x8000
@@ -113,6 +118,7 @@ start:          di
                 call    sgm_probe
                 call    f18a_probe
                 call    vdp_init
+                call    adam_init       ; before NMI on: it swaps the cartridge out
                 xor     a
                 ld      (FRAMES),a
                 ld      (SEEN),a
@@ -166,6 +172,23 @@ frame:          ld      hl,FRAMES
                 or      0xD0
                 ld      l,a
                 ld      a,(hl)                  ; report the fire buttons
+                ld      a,(ADAM_KEYBUF)         ; ADAM keyboard: key hi nibble
+                rrca
+                rrca
+                rrca
+                rrca
+                and     0x0F
+                or      0x80
+                ld      l,a
+                ld      a,(hl)                  ; report at $FF80+hi
+                ld      a,(ADAM_KEYBUF)
+                and     0x0F
+                or      0x90
+                ld      l,a
+                ld      a,(hl)                  ; report at $FF90+lo
+                ld      a,(ADAM_REP_SS)
+                ld      l,a
+                ld      a,(hl)                  ; report at $FFA0+(status<<2|seq)
         IFDEF CONTROLLER2
                 ld      a,c                     ; controller 2, the same way, 64 lower
                 and     0x0F
@@ -306,12 +329,18 @@ a_ay:           ld      b,(hl)
 ; 4 n, then n slots of 9 bytes:
 ;     v2 v1 v0          the three volume writes, tone 2 first: one sample
 ;     lo hi d d d d     four bytes of VRAM at lo, hi|$40
-; and four tail slots with a frame start's chores in place of the VRAM:
+; and seven tail slots with a frame start's chores in place of the VRAM:
 ;     v2 v1 v0          the joystick and the keypad reported
 ;     v2 v1 v0 p p      the fire buttons reported; two PSG bytes that park
 ;                       a tone again (a byte misread then doesn't last)
 ;     v2 v1 v0 (r v)*3  three AY writes, skipped without an SGM
+;     v2 v1 v0          ADAM keyboard poll (RAM stub, cartridge swapped out)
+;     v2 v1 v0          ADAM key hi nibble reported at $FF80+hi
+;     v2 v1 v0          ADAM key lo nibble + status/seq at $FF90/$FFA0
 ;     v2 v1 v0          $FFF0+seq: the next list
+; The ADAM reports use controller 2's report slots (the plugin is built
+; CONTROLLER2 so cvfserve.S takes $FF80-$FFBF selects; cvf_input2()
+; returns hi, lo, status/seq). No controller 2 is read.
 ; Every slot is 333 T, the tail's too (a PSG write counted as 47: 18 and
 ; the chip's 29 T of READY), and a list that starts with 0 4 goes straight
 ; on in the same time. So the samples come at 3579545 / 333 = 10,749 a
@@ -432,7 +461,87 @@ a_pcm:          ld      d,(hl)
                 nop                             ; 15: 333
 .aydone:
 
-; tail 4: the next list
+; tail 4: ADAM keyboard poll. The stub lives in RAM at $7100 because it
+; maps the ADAM's upper internal RAM in place of the cartridge
+; (OUT ($7F),3), checks/arms the keyboard DCB at $FEC4, then maps the
+; cartridge back (OUT ($7F),$0F). On a stock ColecoVision ADAM_ON is 0
+; and the stub just pads: no port writes, no $FEC4 access. Every path
+; is padded to the usual tail length (331-335 T, as tails 1-3).
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                jp      adam_stub_poll          ; 11, in RAM
+adam_tail4_done:
+                nop                             ; 5: harvest path 331
+
+; tail 5: ADAM key hi nibble; a harvested key bumps the seq in
+; ADAM_REP_SS first, so the cart can tell a repeat of the same key
+; from no key. Status bits: 0 no ADAM, 1 keyboard ready, 2 ADAM
+; found but keyboard init failed.
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                ld      a,(ADAM_GOT)            ; 14
+                or      a                       ; 5
+                jr      z,.norep                ; 13 / 8
+                xor     a                       ; 5
+                ld      (ADAM_GOT),a            ; 14
+                ld      a,(ADAM_REP_SS)         ; 14
+                and     3                       ; 8
+                inc     a                       ; 5
+                and     3                       ; 8
+                or      0xA4                    ; 8     status 1, seq+1
+                ld      (ADAM_REP_SS),a         ; 14
+                ld      b,0xFF                  ; 8
+                ld      a,(ADAM_KEYBUF)         ; 14
+                rrca                            ; 5 x4
+                rrca
+                rrca
+                rrca
+                and     0x0F                    ; 8
+                or      0x80                    ; 8
+                ld      c,a                     ; 5
+                ld      a,(bc)                  ; 8     report key hi
+                nop                             ; 5
+                nop                             ; 5: 333
+                jr      .rep5done
+.norep:         ld      b,0xFF                  ; 8
+                ld      a,(ADAM_KEYBUF)         ; 14
+                rrca
+                rrca
+                rrca
+                rrca
+                and     0x0F
+                or      0x80
+                ld      c,a
+                ld      a,(bc)                  ; 71 with the ld b
+                ld      b,5                     ; 8
+.pad5:          djnz    .pad5                   ; 14 x4 + 9
+                nop
+                nop                             ; 335
+.rep5done:
+
+; tail 6: ADAM key lo nibble and status/seq
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                ld      b,0xFF                  ; 8
+                ld      a,(ADAM_KEYBUF)         ; 14
+                and     0x0F                    ; 8
+                or      0x90                    ; 8
+                ld      c,a                     ; 5
+                ld      a,(bc)                  ; 8     report key lo
+                ld      a,(ADAM_REP_SS)         ; 14
+                ld      c,a                     ; 5
+                ld      a,(bc)                  ; 8     report status/seq
+                ld      b,7                     ; 8
+.pad6:          djnz    .pad6                   ; 14 x6 + 9
+                nop                             ; 5: 333
+
+; tail 7: the next list
                 ld      c,PSG
                 outi
                 outi
@@ -636,6 +745,165 @@ f18a_pal:       DB      0x00,0x00,0x00,0x00,0x02,0xD4,0x05,0xD6,0x04,0x5F,0x07,0
 ; backdrop black
 vdp_regs:       DB      0x02,0x80, 0x80,0x81, 0x06,0x82, 0xFF,0x83
                 DB      0x03,0x84, 0x36,0x85, 0x07,0x86, 0x01,0x87
+
+; ---- ADAM keyboard ---------------------------------------------------------
+; On a real ADAM in ColecoVision mode EOS never ran, so the master 6801
+; / AdamNet is initialised here the way EOS HARD INIT does: PCB at
+; $FEC0, hard reset, clock sync ($81/$82), one keyboard DCB at $FEC4,
+; status request, then a 1-byte character read left armed. The key byte
+; is DMA'd by the master into ADAM_KEYBUF (lower RAM), so tail 4's poll
+; only checks the DCB status and re-arms. No EOS code is called.
+; Detection: MIOC (port $7F) readback must track two config writes.
+; A floating bus reads back the IN's high address byte ($55 here), not
+; the config, so a stock console (SGM included: its ports are $50-$53)
+; fails the probe before anything is written to $FEC4. The probe runs
+; from ROM with no stack use while the lower half is swapped, NMI still
+; off (vdp_init left VR1=$80; start enables NMI after this returns).
+adam_init:      xor     a
+                ld      (ADAM_ON),a
+                ld      (ADAM_GOT),a
+                ld      (ADAM_KEYBUF),a
+                ld      a,0xA0                  ; status 0: no ADAM
+                ld      (ADAM_REP_SS),a
+                ld      hl,adam_stub_src
+                ld      de,ADAM_STUB
+                ld      bc,adam_stub_len
+                ldir
+                ld      a,0x0E                  ; lower expansion RAM, cart upper
+                out     (0x7F),a
+                ld      a,0x55
+                in      a,(0x7F)
+                and     0x0F
+                cp      0x0E
+                jr      nz,.noadam
+                ld      a,0x0F                  ; ColecoVision mode
+                out     (0x7F),a
+                ld      a,0x55
+                in      a,(0x7F)
+                and     0x0F
+                cp      0x0F
+                jr      nz,.noadam
+                jp      adam_stub_init          ; RAM stub, jumps back
+.noadam:        ld      a,0x0F                  ; restore, in case it is an ADAM
+                out     (0x7F),a
+adam_init_done: ret
+
+; The RAM stub: poll (tail 4) and init. Assembled for $7100, copied by
+; adam_init. It must run from lower RAM: config 3 maps upper internal
+; RAM over the cartridge, lower half (stub, stack, OS-7) unchanged.
+adam_stub_src:
+                PHASE   ADAM_STUB
+adam_stub_poll: ld      a,(ADAM_ON)             ; 14: 3 if polling, else 0
+                or      a                       ; 5
+                jr      z,.noadam               ; 13 / 8
+                out     (0x7F),a                ; 12: A=3, upper internal RAM
+                ld      a,(0xFEC4)              ; 14: keyboard DCB status
+                cp      0x80                    ; 8
+                jr      c,.pending              ; 13 / 8: read still armed
+                jr      nz,.err                 ; 13 / 8: no-key/error, re-arm
+                ld      (ADAM_GOT),a            ; 14: A=$80, key in ADAM_KEYBUF
+.rearm:         ld      a,1                     ; 8
+                ld      (0xFEC7),a              ; 14: DCB+3 length = 1
+                ld      a,4                     ; 8
+                ld      (0xFEC4),a              ; 14: DCB+0 = read
+.pending:       ld      b,4                     ; pad to harvest length
+.ppad:          djnz    .ppad
+                nop
+                ld      a,0x0F                  ; 8
+                out     (0x7F),a                ; 12: cartridge back
+                jp      adam_tail4_done         ; 11
+.err:           jr      $+2                     ; 13: pad to harvest length
+                jr      .rearm
+.noadam:        ld      b,8                     ; pad only: stock console
+.pad:           djnz    .pad
+                nop
+                nop
+                jp      adam_tail4_done
+adam_stub_init: ld      a,3
+                out     (0x7F),a                ; upper internal RAM
+                ld      hl,0xFEC0               ; zero PCB + DCB area
+                ld      de,0xFEC1
+                ld      bc,127
+                ld      (hl),0
+                ldir
+                ld      a,0xC0                  ; PCB+1/+2: PCB at $FEC0
+                ld      (0xFEC1),a
+                ld      a,0xFE
+                ld      (0xFEC2),a
+                ld      a,1
+                ld      (0xFEC3),a              ; PCB+3: one active DCB
+                ld      a,0x0F                  ; AdamNet hard reset
+                out     (0x3F),a
+                ld      bc,1000                 ; ~8 ms
+                call    adam_delay
+                xor     a
+                out     (0x3F),a
+                ld      bc,23800                ; ~200 ms: roll call
+                call    adam_delay
+                ld      a,1                     ; sync Z80 clock
+                ld      (0xFEC0),a
+                call    adam_wait_pcb
+                cp      0x81
+                jr      nz,adam_stub_fail
+                ld      a,2                     ; sync master clock
+                ld      (0xFEC0),a
+                call    adam_wait_pcb
+                cp      0x82
+                jr      nz,adam_stub_fail
+                ld      a,1                     ; keyboard DCB at $FEC4
+                ld      (0xFEC4+16),a           ; +16 device 1 (keyboard)
+                ld      (0xFEC4+17),a           ; +17 max length 1
+                ld      (0xFEC7),a              ; +3 length 1
+                ld      a,ADAM_KEYBUF & 0xFF
+                ld      (0xFEC5),a              ; +1/+2 buffer: lower RAM
+                ld      a,ADAM_KEYBUF >> 8
+                ld      (0xFEC6),a
+                ld      a,1                     ; status request
+                ld      (0xFEC4),a
+                call    adam_wait_dcb
+                cp      0x80
+                jr      nz,adam_stub_fail
+                ld      a,1                     ; arm the first character read
+                ld      (0xFEC7),a
+                ld      a,4
+                ld      (0xFEC4),a
+                ld      a,3
+                ld      (ADAM_ON),a
+                ld      a,0xA4                  ; status 1, seq 0
+                ld      (ADAM_REP_SS),a
+                ld      a,0x0F
+                out     (0x7F),a
+                jp      adam_init_done
+adam_stub_fail: ld      a,0xA8                  ; status 2: ADAM, no keyboard
+                ld      (ADAM_REP_SS),a
+                xor     a
+                ld      (ADAM_ON),a
+                ld      a,0x0F
+                out     (0x7F),a
+                jp      adam_init_done
+; poll PCB+0 / DCB+0 until >= $80, ~100 ms timeout; A = status (0 on
+; timeout, which matches no expected value). Runs in RAM, config 3.
+adam_wait_pcb:  ld      hl,0xFEC0
+                jr      adam_wait
+adam_wait_dcb:  ld      hl,0xFEC4
+adam_wait:      ld      bc,6000
+.loop:          ld      a,(hl)
+                cp      0x80
+                ret     nc
+                dec     bc
+                ld      a,b
+                or      c
+                jr      nz,.loop
+                xor     a
+                ret
+adam_delay:     dec     bc                      ; ~30 T a turn
+                ld      a,b
+                or      c
+                jr      nz,adam_delay
+                ret
+                DEPHASE
+adam_stub_len   EQU     $ - adam_stub_src
+                ASSERT  adam_stub_len < 0x300   ; stub below the $7400 stack
 
                 ASSERT  $ <= LIST                ; (the kernel below its list)
                 SAVEBIN "vzkernel.bin",0x8000,0x4000

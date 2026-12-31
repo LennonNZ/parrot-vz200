@@ -303,6 +303,10 @@ bool cancel_repeating_timer(repeating_timer_t *timer) {
 static uint8_t joy_held;        // wired.h's WIRED_* order: up right down left fire fire2
 static int key_held = -1;
 static uint8_t joy2_held;       // controller 2's, the same way
+// VZ200 v0.9.3: the kernel reports an ADAM keyboard in controller 2's
+// slots (hi, lo, status/seq); adamkey=XX scripts one key byte.
+static uint8_t adam_sim_key;
+static int adam_sim_seq, adam_sim_status;
 static int key2_held = -1;
 static bool pad_in[CVUSB_PAD_MAX];      // USB pads 1 and 2
 static gamepad_t pad_state[CVUSB_PAD_MAX];
@@ -429,6 +433,8 @@ static void event(const char *what, const char *v) {
     else if (!strcmp(what, "key")) key_held = keypad_key(what, v);
     else if (!strcmp(what, "joy2")) joy2_held = (uint8_t)names(v, joy, 6);
     else if (!strcmp(what, "key2")) key2_held = keypad_key(what, v);
+    else if (!strcmp(what, "adamkey")) { adam_sim_key = (uint8_t)strtol(v, NULL, 16); adam_sim_status = 1; adam_sim_seq = (adam_sim_seq + 1) & 3; }
+    else if (!strcmp(what, "adamstatus")) adam_sim_status = atoi(v);
     else if ((k = pad_of(what, "pad", "")) >= 0) {
         pad_in[k] = strcmp(v, "off") != 0;
         if (pad_in[k]) pad_state[k].buttons = names(v, pad, 18);
@@ -751,10 +757,11 @@ static struct { size_t n; uint8_t bytes[CVF_LIST_MAX]; } f_last;
 typedef struct { uint32_t kit, vb, real, vb_vram; bool pcm; } f_cost_t;
 // yargkernel.asm: AY pairs (4 in the blank part, 3 in the other), and the
 // sample stream (4 in the second part; it ends the list): n slots of 3 PSG
-// bytes, an address and 4 bytes of VRAM, then 4 slots with the frame's
-// chores (3, 3 + 2 park bytes, 3 + 3 AY pairs, 3), all PCM_SLOT_T long
+// bytes, an address and 4 bytes of VRAM, then 7 slots with the frame's
+// chores (3, 3 + 2 park bytes, 3 + 3 AY pairs, 3, 3, 3, 3; VZ200
+// v0.9.3 ADAM keyboard tails, was 4), all PCM_SLOT_T long
 #define PCM_SLOT_T 333
-#define PCM_LIST_BYTES(n) (2u + 9u * (n) + 20u)
+#define PCM_LIST_BYTES(n) (2u + 9u * (n) + 29u)
 static bool f_cost(const uint8_t *s, size_t n, f_cost_t *c, bool loud) {
     size_t i = 0;
     bool vblank = true;
@@ -793,7 +800,7 @@ static bool f_cost(const uint8_t *s, size_t n, f_cost_t *c, bool loud) {
             // the sample stream: the whole list after an empty blank part
             if (!f_b2b || i != 1 || i + PCM_LIST_BYTES(s[i + 1]) != n) { if (loud) fail("a sample stream that isn't the whole list"); return false; }
             c->pcm = true;
-            c->real = PCM_SLOT_T * (s[i + 1] + 4u);
+            c->real = PCM_SLOT_T * (s[i + 1] + 7u);
             c->kit += c->real;
             return true;
         } else if (op == 0) {
@@ -845,7 +852,7 @@ static void f_run(const uint8_t *s, size_t n, uint32_t t0, bool real, bool in_bl
             i += 2u + 2u * s[i + 1];
         } else if (op == 4) {
             // the sample stream: 3 PSG bytes a slot, 4 VRAM bytes with
-            // them, then the 4 tail slots (park bytes in the second)
+            // them, then the 7 tail slots (park bytes in the second)
             const unsigned sn = s[i + 1];
             i += 2;
             for (unsigned k = 0; k < sn; k++, i += 9, t += PCM_SLOT_T) {
@@ -856,7 +863,9 @@ static void f_run(const uint8_t *s, size_t n, uint32_t t0, bool real, bool in_bl
             }
             SIM_PSG(s + i, 3, t - 67); SIM_PSG(s + i + 3, 5, t + PCM_SLOT_T - 67);
             SIM_PSG(s + i + 8, 3, t + 2 * PCM_SLOT_T - 67); SIM_PSG(s + i + 17, 3, t + 3 * PCM_SLOT_T - 67);
-            f_psg_bytes += 3 * (sn + 4) + 2;
+            SIM_PSG(s + i + 20, 3, t + 4 * PCM_SLOT_T - 67); SIM_PSG(s + i + 23, 3, t + 5 * PCM_SLOT_T - 67);
+            SIM_PSG(s + i + 26, 3, t + 6 * PCM_SLOT_T - 67);
+            f_psg_bytes += 3 * (sn + 7) + 2;
             break;
         } else if (vblank) { vblank = false; t += 54; i++; }
         else break;
@@ -1027,7 +1036,14 @@ static void f_controller(uint8_t held, int key_down, uint8_t *joy, uint8_t *fire
 
 void cvf_input(uint8_t *joy, uint8_t *fire, uint8_t *key) { f_controller(joy_held, key_held, joy, fire, key); }
 #ifdef CVF_CTRL2
-void cvf_input2(uint8_t *joy, uint8_t *fire, uint8_t *key) { f_controller(joy2_held, key2_held, joy, fire, key); }
+// VZ200 kernel: controller 2's report slots carry the ADAM keyboard
+// (key hi, key lo, (status<<2)|seq), not a second pad.
+void cvf_input2(uint8_t *joy, uint8_t *fire, uint8_t *key) {
+    (void)joy2_held; (void)key2_held;
+    *joy = (uint8_t)(adam_sim_key >> 4);
+    *fire = (uint8_t)(adam_sim_key & 15);
+    *key = (uint8_t)((adam_sim_status << 2) | adam_sim_seq);
+}
 #endif
 
 bool cvf_publish(const uint8_t *list, size_t n) {

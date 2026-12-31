@@ -253,7 +253,8 @@ static void try_rom(void) {
     if (read_whole(&en, vz.rom, 16384, &len)) { vz.rom_loaded = true; return; }
   }
 }
-static uint8_t prog_small[8192]; // no-PSRAM fallback; PSRAM cap is 64K
+static uint8_t prog_small[4096]; // no-PSRAM fallback (was 8192; ADAM code
+                                 // needed the RAM); PSRAM cap is 64K
 static uint8_t *prog_buf = prog_small; // PSRAM when available
 static uint32_t prog_cap = sizeof prog_small;
 
@@ -629,6 +630,75 @@ static void apply_usb(void) {
   if (vz_key_for_char(2, &r, &c))
     vz_set_key(&vz, r, c, usb_ctrl || pad.key == CVIN_HASH);
 }
+
+// ADAM keyboard (v0.9.3): on a real ADAM the kernel initialises
+// AdamNet at start-up (no EOS in ColecoVision mode) and polls the
+// keyboard DCB in a sample-stream tail slot, reporting the key byte
+// as two nibbles plus status/seq in controller 2's report slots
+// (cvf_input2: hi, lo, (status<<2)|seq; status 0 no ADAM, 1 ready,
+// 2 ADAM but keyboard init failed). The keyboard sends character
+// events, no key-up, so each byte is queued and held on the VZ
+// matrix for a few lists, then released for a few (BASIC debounce),
+// generally -- BASIC and games alike. Mapping: ASCII as labelled
+// (lowercase types uppercase, as with USB), Return, Backspace and
+// Delete as CTRL+H, Tab as space, CTRL+letter as CTRL+letter,
+// arrows as Q/A/O/P, SmartKeys I-VI as 1-6; Home/Wild Card/Undo/
+// Move/Store/Insert/Print/Clear are ignored.
+static int adam_status;               // 0 none, 1 ready, 2 failed
+static int adam_seq = -1;
+typedef struct { char ch; bool ctrl; } adam_ev_t;
+static adam_ev_t adam_q[32];
+static int adam_qh, adam_qt;
+static char adam_cur;
+static bool adam_cur_ctrl;
+static int adam_phase;                // >0 holding, <0 gap, 0 idle
+static void adam_push(char ch, bool ctrl) {
+  int n = (adam_qt + 1) & 31;
+  if (n != adam_qh) { adam_q[adam_qt] = (adam_ev_t){ch, ctrl}; adam_qt = n; }
+}
+static void adam_decode(uint8_t b) {
+  if (b >= 0x20 && b < 0x7F) adam_push((char)b, false);
+  else if (b == 0x0D) adam_push('\r', false);
+  else if (b == 0x08 || b == 0x97) adam_push('H', true);
+  else if (b == 0x09) adam_push(' ', false);
+  else if (b >= 1 && b <= 26) adam_push((char)('A' + b - 1), true);
+  else if (b == 0xA0) adam_push('Q', false);        // arrows: QAOP
+  else if (b == 0xA2) adam_push('A', false);
+  else if (b == 0xA3) adam_push('O', false);
+  else if (b == 0xA1) adam_push('P', false);
+  else if (b >= 0x81 && b <= 0x86) adam_push((char)('1' + b - 0x81), false);
+}
+static void adam_poll_input(void) {
+  uint8_t hi, lo, ss;
+  cvf_input2(&hi, &lo, &ss);
+  adam_status = (ss >> 2) & 3;
+  int seq = ss & 3;
+  if (adam_seq < 0) { adam_seq = seq; return; }     // first read: sync
+  if (seq != adam_seq) {
+    adam_seq = seq;
+    if (adam_status == 1) adam_decode((uint8_t)((hi << 4) | lo));
+  }
+}
+static void adam_set_cur(bool down) {
+  set_char(adam_cur, down);
+  if (adam_cur_ctrl) vz_set_key(&vz, 1, 2, down);   // CTRL row1 col2
+}
+static void apply_adam(void) {
+  if (adam_phase > 0) {
+    adam_set_cur(true);
+    if (--adam_phase == 0) { adam_set_cur(false); adam_phase = -6; }
+  } else if (adam_phase < 0) {
+    adam_phase++;
+  } else if (adam_qh != adam_qt) {
+    adam_cur = adam_q[adam_qh].ch;
+    adam_cur_ctrl = adam_q[adam_qh].ctrl;
+    adam_qh = (adam_qh + 1) & 31;
+    adam_phase = 6;
+    adam_set_cur(true);
+    adam_phase--;
+  }
+}
+
 // Real speaker waveform: run the VZ in slices, average the signed
 // speaker level, play it through the kernel sample stream
 // (frame.h) at 10,749 samples/s (v0.9.0, the YARG v0.24 fix;
@@ -711,6 +781,10 @@ int main(void) {
     seen = cvf_frames();        // a TV frame started: build the next list
     uint8_t joy, fire, key;
     cvf_input(&joy, &fire, &key);
+    adam_poll_input();
+    if (booted && adam_status == 1 &&
+        strstr(status, "USB KEYBOARD / STICK"))
+      snprintf(status, sizeof status, "VZ BASIC - ADAM/USB KEYBOARD");
     if ((fire & 4) && !f18a) { f18a = true; rendered_once = false; }
     cvin_frame(&pad, joy, fire, key);
     cvin_update(&pad);
@@ -766,7 +840,8 @@ int main(void) {
           rebuild_fat(-1); vz_boot_basic(&vz); booted = true;
           rendered_once = false; vz_time = 0; next_irq = 3580000 / 50;
           audio_reset();
-          snprintf(status, sizeof status, "VZ BASIC - USB KEYBOARD / STICK");
+          snprintf(status, sizeof status, "%s", adam_status == 1
+              ? "VZ BASIC - ADAM/USB KEYBOARD" : "VZ BASIC - USB KEYBOARD / STICK");
           cvf_note("VZ200: BASIC");
         } else if (!booted)
           snprintf(status, sizeof status, "%d FILES, %d PROGRAMS IN /VZ200",
@@ -778,6 +853,7 @@ int main(void) {
     if (booted) {
       apply_pad();
       apply_usb();
+      apply_adam();
       run_list_samples();
     } else {
       for (int k = 0; k < FRAME_SAMPLES; k++) levels[k] = PCM_REST;
@@ -787,6 +863,13 @@ int main(void) {
         if (pressed & CVIN_DOWN) sel = (sel + 1) % nbrowser;
         if (pressed & CVIN_UP) sel = (sel + nbrowser - 1) % nbrowser;
         if ((pressed & CVIN_FIRE_L) || k >= 0) boot_entry(browser[sel]);
+        while (adam_qh != adam_qt) {        // ADAM arrows/Return in menu
+          char ch = adam_q[adam_qh].ch;
+          adam_qh = (adam_qh + 1) & 31;
+          if (ch == 'A' && sel < nbrowser - 1) sel++;
+          else if (ch == 'Q' && sel > 0) sel--;
+          else if (ch == '\r') { boot_entry(browser[sel]); break; }
+        }
       }
     }
     render();
