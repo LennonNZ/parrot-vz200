@@ -25,6 +25,7 @@ static vz_t vz;
 static vfat_t fat;
 static char status[64] = "PUT .VZ FILES IN /VZ200";
 static bool booted, tried, mounted;
+static bool keys_qam; // stick scheme: false QAOP+WASD, true Q/A/M/comma (keypad * toggles)
 static bool f18a; // kernel probe: fire-report bit 2 (F18A palette loaded)
 static bool rendered_once;
 static int dc_state; // DC block state, avg x256
@@ -535,7 +536,8 @@ static void render(void) {
   for (int i = 0; i < nbrowser && i < 14; i++)
     LINE(32 + i * 10, i == sel ? FC_LYELLOW : FC_WHITE, "%s %.36s",
          i == sel ? ">" : " ", browser[i]->label);
-  LINE(160, FC_GRAY, "Stick + fire to run");
+  LINE(160, FC_GRAY, "Stick + fire to run, * keys %s",
+       keys_qam ? "Q/A/M/comma" : "QAOP+WASD");
   LINE(180, FC_GRAY, "%.40s", status);
   #undef LINE
   for (int y = 0; y < 192; y++) {
@@ -565,12 +567,24 @@ static void apply_pad(void) {
   // down-left. A WASD-only game loses stick-Left (USB 'A' still works).
   const bool up = !!(pad.held & CVIN_UP), down = !!(pad.held & CVIN_DOWN);
   const bool left = !!(pad.held & CVIN_LEFT), right = !!(pad.held & CVIN_RIGHT);
-  set_char('W', up);   set_char('Q', up);
-  set_char('S', down); set_char('A', down);
-  set_char('O', left); set_char('M', left); // PLUMMET: Q/A/M/comma
-  set_char('D', right); set_char('P', right); set_char(',', right);
+  // FOX FORCE FIVE is Q/A/M/comma with P=pause and W=call a friend, so
+  // sending every scheme at once pauses it when steering right and
+  // calls a friend when steering up. Keypad * toggles to that scheme
+  // alone (fire2 = W there); default keeps QAOP+WASD for VZTYPE.
+  if (keys_qam) {
+    set_char('W', !!(pad.held & CVIN_FIRE_R));
+    set_char('Q', up); set_char('A', down);
+    set_char('M', left); set_char(',', right);
+    set_char('S', false); set_char('O', false);
+    set_char('D', false); set_char('P', false);
+  } else {
+    set_char('W', up);   set_char('Q', up);
+    set_char('S', down); set_char('A', down);
+    set_char('O', left); set_char('M', left); // PLUMMET: Q/A/M/comma
+    set_char('D', right); set_char('P', right); set_char(',', right);
+  }
   set_char(' ', !!(pad.held & CVIN_FIRE_L));
-  set_char('\r', !!(pad.held & CVIN_FIRE_R));
+  set_char('\r', !keys_qam && !!(pad.held & CVIN_FIRE_R));
   for (int d = 0; d <= 9; d++) set_char('0' + d, pad.key == d);
   int r, c;
   if (vz_key_for_char(1, &r, &c)) vz_set_key(&vz, r, c, pad.key == CVIN_STAR);
@@ -596,16 +610,17 @@ static void apply_usb(void) {
     char ch = 0;
     if (k.ascii && (unsigned char)k.ascii < 128)
       ch = (char)toupper((unsigned char)k.ascii);
-    else if (k.usage == 0x52) ch = 'W';
-    else if (k.usage == 0x51) ch = 'S';
-    else if (k.usage == 0x4F) ch = 'D';
+    else if (k.usage == 0x52) ch = keys_qam ? 0 : 'W';
+    else if (k.usage == 0x51) ch = keys_qam ? 0 : 'S';
+    else if (k.usage == 0x4F) ch = keys_qam ? 0 : 'D';
     if (ch) usb_held[(unsigned char)ch] = k.down;
     // Arrows also give the QAOP scheme, like the stick (above);
     // Left is 'O' alone, Down is 'A'+'S' ('A' cannot be both).
+    // In Q/A/M/comma scheme (keypad *) arrows give only that scheme.
     if (k.usage == 0x52) usb_held['Q'] = k.down;
     else if (k.usage == 0x51) usb_held['A'] = k.down;
-    else if (k.usage == 0x50) { usb_held['O'] = k.down; usb_held['M'] = k.down; }
-    else if (k.usage == 0x4F) { usb_held['P'] = k.down; usb_held[','] = k.down; }
+    else if (k.usage == 0x50) { if (!keys_qam) usb_held['O'] = k.down; usb_held['M'] = k.down; }
+    else if (k.usage == 0x4F) { if (!keys_qam) usb_held['P'] = k.down; usb_held[','] = k.down; }
   }
   bool any_held = false, need_shift = false;
   for (int ch = 0; ch < 128; ch++) {
@@ -851,6 +866,11 @@ int main(void) {
       }
     }
     if (booted) {
+      if (cvin_key(&pad) == CVIN_STAR) {
+        keys_qam = !keys_qam;
+        snprintf(status, sizeof status, "KEYS %s (* TOGGLES)",
+                 keys_qam ? "Q/A/M/COMMA" : "QAOP+WASD");
+      }
       apply_pad();
       apply_usb();
       apply_adam();
@@ -862,7 +882,8 @@ int main(void) {
         const int k = cvin_key(&pad);
         if (pressed & CVIN_DOWN) sel = (sel + 1) % nbrowser;
         if (pressed & CVIN_UP) sel = (sel + nbrowser - 1) % nbrowser;
-        if ((pressed & CVIN_FIRE_L) || k >= 0) boot_entry(browser[sel]);
+        if (k == CVIN_STAR) { keys_qam = !keys_qam; rendered_once = false; }
+        else if ((pressed & CVIN_FIRE_L) || k >= 0) boot_entry(browser[sel]);
         while (adam_qh != adam_qt) {        // ADAM arrows/Return in menu
           char ch = adam_q[adam_qh].ch;
           adam_qh = (adam_qh + 1) & 31;

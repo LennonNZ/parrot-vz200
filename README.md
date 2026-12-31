@@ -16,12 +16,14 @@ made or approved by them.
   Lowercase types uppercase, as with USB. The kernel initialises
   AdamNet itself at start-up (EOS never runs in ColecoVision mode);
   on a stock ColecoVision nothing changes.
-- USB keyboard (powered hub): full VZ keyboard, arrows = W/S/D + Q/A/O/P + M/comma
-- Coleco stick: Q/A/O/P + W/S/D + M/comma together (all VZ schemes;
-  PLUMMET is Q/A/M/comma, VZTYPE
-  is Q/A/O/P — v0.9.0's W/A/S/D-only stick left Up/Down/Right dead
-  there and Left moved the ship down. 'A' can only be Down, so a
-  W/A/S/D-only game loses stick-Left; USB 'A' still works)
+- USB keyboard (powered hub): full VZ keyboard; arrows follow the
+  stick scheme below
+- Coleco stick / USB arrows: keypad `*` toggles scheme (v0.9.4) —
+  default Q/A/O/P + W/S/D (VZTYPE), or Q/A/M/comma alone
+  (FOX FORCE FIVE / PLUMMET; in that scheme right fire = W).
+  Sending all schemes at once paused Fox Force Five on stick-Right
+  (P = pause) and called a wingmate on Up (W). 'A' can only be
+  Down, so a W/A/S/D-only game loses stick-Left; USB 'A' still works
 - Left fire: space
 - Right fire: return
 - Coleco keypad: digits, `*` shift, `#` ctrl
@@ -495,3 +497,17 @@ screenshots/adam-v093/. Simulator cannot prove AdamNet timing:
 real ADAM keyboard test is Craig's. Unproven points: fabricated
 single DCB vs EOS full scan, no-key completion code, keyboard
 queue/repeat behaviour.
+
+## v0.9.4 (Fox Force Five stick scheme; ADAM + Fox reconciled)
+
+Keypad `*` toggles stick/USB-arrow scheme QAOP+WASD (default,
+VZTYPE) <-> Q/A/M/comma alone (FOX FORCE FIVE/PLUMMET), fire2=W in
+Q/A/M/comma. This build includes the v0.9.3 ADAM keyboard unchanged.
+
+Tested v0.9.4, simulator --headless --strict, both features in the
+one build: scripted ADAM bytes in BASIC (PRINT 2+3 -> 5, RUN ->
+ADAM OK, status "VZ BASIC - ADAM/USB KEYBOARD") and FOXFORCE-sd.zip
+as given (indexes once, Stage 1 steer/fire/wingmate in Q/A/M/comma,
+no pause on Right, no wingmate call on Up; deliberate fire2 calls
+one). Videos + screenshots in screenshots/reconcile-v094/.
+Real ADAM / real-cart test is Craig's.
