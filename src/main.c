@@ -529,7 +529,7 @@ static void render(void) {
     LINE(52, FC_WHITE, "Put .VZ or .ZIP in /VZ200");
     LINE(72, FC_WHITE, "BASIC ROM: /BIOS/VZ300.ROM");
     LINE(92, FC_GRAY, "USB keyboard: full VZ keys");
-    LINE(112, FC_GRAY, "Stick W/A/S/D, fire space");
+    LINE(112, FC_GRAY, "Stick WASD+QAOP, fire space");
   }
   for (int i = 0; i < nbrowser && i < 14; i++)
     LINE(32 + i * 10, i == sel ? FC_LYELLOW : FC_WHITE, "%s %.36s",
@@ -557,10 +557,17 @@ static void set_char(char ch, bool down) {
   }
 }
 static void apply_pad(void) {
-  set_char('W', !!(pad.held & CVIN_UP));
-  set_char('S', !!(pad.held & CVIN_DOWN));
-  set_char('A', !!(pad.held & CVIN_LEFT));
-  set_char('D', !!(pad.held & CVIN_RIGHT));
+  // Both common VZ schemes at once: WASD and QAOP (VZTYPE is QAOP;
+  // WASD-only left Up/Down/Right dead there and Left, as 'A', moved
+  // the ship down). 'A' is Down in QAOP but Left in WASD, so it can
+  // only be Down: Left sends 'O' alone, else QAOP games diagonal
+  // down-left. A WASD-only game loses stick-Left (USB 'A' still works).
+  const bool up = !!(pad.held & CVIN_UP), down = !!(pad.held & CVIN_DOWN);
+  const bool left = !!(pad.held & CVIN_LEFT), right = !!(pad.held & CVIN_RIGHT);
+  set_char('W', up);   set_char('Q', up);
+  set_char('S', down); set_char('A', down);
+  set_char('O', left); set_char('M', left); // PLUMMET: Q/A/M/comma
+  set_char('D', right); set_char('P', right); set_char(',', right);
   set_char(' ', !!(pad.held & CVIN_FIRE_L));
   set_char('\r', !!(pad.held & CVIN_FIRE_R));
   for (int d = 0; d <= 9; d++) set_char('0' + d, pad.key == d);
@@ -590,9 +597,14 @@ static void apply_usb(void) {
       ch = (char)toupper((unsigned char)k.ascii);
     else if (k.usage == 0x52) ch = 'W';
     else if (k.usage == 0x51) ch = 'S';
-    else if (k.usage == 0x50) ch = 'A';
     else if (k.usage == 0x4F) ch = 'D';
     if (ch) usb_held[(unsigned char)ch] = k.down;
+    // Arrows also give the QAOP scheme, like the stick (above);
+    // Left is 'O' alone, Down is 'A'+'S' ('A' cannot be both).
+    if (k.usage == 0x52) usb_held['Q'] = k.down;
+    else if (k.usage == 0x51) usb_held['A'] = k.down;
+    else if (k.usage == 0x50) { usb_held['O'] = k.down; usb_held['M'] = k.down; }
+    else if (k.usage == 0x4F) { usb_held['P'] = k.down; usb_held[','] = k.down; }
   }
   bool any_held = false, need_shift = false;
   for (int ch = 0; ch < 128; ch++) {

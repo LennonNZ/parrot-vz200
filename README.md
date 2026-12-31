@@ -10,8 +10,12 @@ made or approved by them.
 
 ## Controls
 
-- USB keyboard (powered hub): full VZ keyboard, arrows = W/A/S/D
-- Coleco stick: W/A/S/D
+- USB keyboard (powered hub): full VZ keyboard, arrows = W/S/D + Q/A/O/P + M/comma
+- Coleco stick: Q/A/O/P + W/S/D + M/comma together (all VZ schemes;
+  PLUMMET is Q/A/M/comma, VZTYPE
+  is Q/A/O/P — v0.9.0's W/A/S/D-only stick left Up/Down/Right dead
+  there and Left moved the ship down. 'A' can only be Down, so a
+  W/A/S/D-only game loses stick-Left; USB 'A' still works)
 - Left fire: space
 - Right fire: return
 - Coleco keypad: digits, `*` shift, `#` ctrl
@@ -437,3 +441,25 @@ no clipping; active seconds OCTO 19/19, VZTYPE 11/27, VZANITY
 53/59, HALCYON 88/99, BASIC 3/19. Videos + WAVs + screenshots
 in screenshots/audio-v090/. RAM 3,128 bytes free. Host/simulator
 tested only; real-cart verdict is Craig's.
+
+## v0.9.2 (PLUMMET)
+
+PLUMMET-sd.zip as given crashed to BASIC after LOADING: its own SD
+routine, copied into the DOS SRAM, starts at $5EFC, so executing
+through $5F00/$5F03 (its LD B,5 / CALL $5F2A bytes) tripped the
+VZDOS HLE, which popped a data word as the return address. The HLE
+now only intercepts a real CALL $5F00/$5F03 (CD 00 5F / CD 03 5F
+before the stacked return address), never fall-through. Stick and
+USB arrows also send M/comma (PLUMMET's Q/A/M/comma roll keys;
+O/P alone left Left/Right dead there).
+
+Tested v0.9.2, simulator --headless --strict, zip as given in
+/VZ200: first launch indexes the 195 MB .DAT (four .ZX parts),
+cached launch loads, title, fire starts Course 1-1, stick
+down+right/right/down/left/up rolls the marble (over the edge,
+respawn), fire brakes. Audio peak 0.247, no clipping, title and
+rolling sound present. Video + screenshots in
+screenshots/plummet-v092/. OCTO/VZTYPE 20 s and HALCYON host
+regression clean. Host/simulator tested only; real-cart verdict
+is Craig's. Note PLUMMET saves progress to the SD card on real
+hardware; virtual-card writes are still dropped here.

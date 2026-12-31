@@ -88,7 +88,17 @@ int vz_step(vz_t*v){
    v->cycles+=13; return 13;
  }
  if(v->halted){v->cycles+=4;return 4;}
- if(!v->dos_loaded&&(v->pc==0x5F00||v->pc==0x5F03)){
+ // Only a CALL $5F00/$5F03 is VZDOS. A program that copies its own
+ // code into the DOS SRAM can execute *through* those addresses
+ // (PLUMMET's SD routine starts at $5EFC, so $5F00/$5F03 are its
+ // LD B,5 / CALL $5F2A bytes); intercepting fall-through there
+ // popped a data word as the return address and crashed to BASIC.
+ // A real call leaves CD 00 5F / CD 03 5F just before the return
+ // address on the stack.
+ uint16_t dos_ret=rd(v,v->sp)|(rd(v,v->sp+1)<<8);
+ bool dos_call=!v->dos_loaded&&(v->pc==0x5F00||v->pc==0x5F03)&&
+   rd(v,dos_ret-3)==0xCD&&rd(v,dos_ret-2)==(v->pc&0xFF)&&rd(v,dos_ret-1)==0x5F;
+ if(dos_call){
    // BennVenn VZDOS HLE: $5F00 open file named at HL (quoted), $5F03 continue.
    // Results the loader checks: ($FB03)=1, ($FB05)=1, LBA at $FB06..$FB08.
    if(v->pc==0x5F00){
