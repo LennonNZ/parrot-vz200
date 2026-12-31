@@ -212,6 +212,7 @@ static bool dac_open;
 static uint8_t *frame_sample(uint8_t *p, int level) {
   if (dac_open) { if (dac_gain < 256) dac_gain += 2; }
   else if (dac_gain > 0) dac_gain -= 2;
+  if (!dac_gain) { *p++ = 0x9F; *p++ = 0xBF; *p++ = 0xDF; return p; }
   level = PCM_REST + (level - PCM_REST) * dac_gain / 256;
   if (level < 0) level = 0;
   if (level > 255) level = 255;
